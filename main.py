@@ -1,6 +1,4 @@
-from torch.utils.data import DataLoader
-
-from util import run
+from util import run, build_dataloaders
 from config import RunConfig, OptimizeConfig
 
 import argparse
@@ -32,8 +30,7 @@ def main():
 
     # Load data
     ds_train, ds_val = base_config.load_data()
-    dl_train = DataLoader(ds_train, batch_size=base_config.batch_size, shuffle=True)
-    dl_val = DataLoader(ds_val, batch_size=base_config.batch_size, shuffle=False)
+    dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)
 
     # Run
     if args.optimize_config:
@@ -59,15 +56,21 @@ def main():
             trial.set_user_attr("group_name", group_name)
 
             return run(
-                run_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner
+                run_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner,
+                objective=optimize_config.objective,
             )
 
-        study = optimize_config.create_study(project=f"{base_config.project}_Opt")
+        study = optimize_config.create_study(
+            project=f"{base_config.project}_Opt", pruner=pruner,
+        )
         study.optimize(
             lambda trial: objective(
                 trial, base_config, optimize_config, dl_train, dl_val
             ),
             n_trials=optimize_config.trials,
+            # Config-dependent runtime failures (OOM, shape errors) become FAIL
+            # trials; other exceptions (bugs) propagate and stop the study.
+            catch=(RuntimeError,),
         )
 
         print("Best trial:")

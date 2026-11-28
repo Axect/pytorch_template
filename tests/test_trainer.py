@@ -158,3 +158,81 @@ def test_trainer_no_op_when_start_epoch_at_or_past_end():
     trainer.train(dl_train, dl_val, epochs=2, start_epoch=2)
     assert seen_epochs == []
     assert end_fired == [True]
+
+
+# ---------------------------------------------------------------------------
+# run() error propagation
+# ---------------------------------------------------------------------------
+
+def _tiny_loaders():
+    train_ds, val_ds = load_data(n=100)
+    return DataLoader(train_ds, batch_size=32), DataLoader(val_ds, batch_size=32)
+
+
+def _boom(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+def test_run_reraises_original_error(tmp_path, monkeypatch):
+    """A training error surfaces as itself, not as optuna.TrialPruned."""
+    import util
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(util.Trainer, "train_epoch", _boom)
+    config = default_run_config().with_overrides(wandb=False, epochs=1)
+    dl_train, dl_val = _tiny_loaders()
+    with pytest.raises(RuntimeError, match="boom"):
+        util.run(config, dl_train, dl_val, group_name="g")
+
+
+def test_hpo_runtime_error_marks_trial_failed(tmp_path, monkeypatch):
+    """With catch=(RuntimeError,) a failing trial is FAIL, not PRUNED."""
+    import optuna
+    import util
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(util.Trainer, "train_epoch", _boom)
+    config = default_run_config().with_overrides(wandb=False, epochs=1)
+    dl_train, dl_val = _tiny_loaders()
+
+    study = optuna.create_study()
+    study.optimize(
+        lambda t: util.run(config, dl_train, dl_val, group_name=f"g{t.number}",
+                           trial=t),
+        n_trials=1, catch=(RuntimeError,),
+    )
+    assert study.trials[0].state == optuna.trial.TrialState.FAIL
+
+
+class _NaNAfter(torch.nn.Module):
+    """MSE that returns NaN from the (after+1)-th call onward."""
+    def __init__(self, after):
+        super().__init__()
+        self.after, self.calls = after, 0
+
+    def forward(self, y_pred, y):
+        self.calls += 1
+        loss = torch.nn.functional.mse_loss(y_pred, y)
+        return loss * float("nan") if self.calls > self.after else loss
+
+
+def test_run_divergence_keeps_last_finite_weights(tmp_path, monkeypatch):
+    """On divergence, latest_model.pt and model.pt hold the last finite epoch."""
+    import math
+    import util
+    from config import RunConfig
+    monkeypatch.chdir(tmp_path)
+    # 80 train / 20 val samples at batch 32 -> 3 train + 1 val calls per epoch.
+    # after=9 -> NaN on the 2nd train batch of epoch 2.
+    monkeypatch.setattr(RunConfig, "create_criterion", lambda self: _NaNAfter(9))
+    config = default_run_config().with_overrides(wandb=False, epochs=5, seeds=[1])
+    dl_train, dl_val = _tiny_loaders()
+
+    loss = util.run(config, dl_train, dl_val, group_name="g")
+    assert math.isinf(loss)
+
+    run_path = tmp_path / "runs" / config.project / "g" / "1"
+    latest = torch.load(run_path / "latest_model.pt", weights_only=False)
+    assert latest["epoch"] == 1
+    final = torch.load(run_path / "model.pt", weights_only=True)
+    for k, v in final.items():
+        assert torch.isfinite(v).all()
+        assert torch.equal(v, latest["model_state_dict"][k])

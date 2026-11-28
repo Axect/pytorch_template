@@ -64,11 +64,11 @@ Trainer.val_epoch()
 
 ### 1. `NaNDetectionCallback` — priority 5
 
-**What it does:** After each epoch, checks whether `train_loss` or `val_loss` is `NaN`. If so, sets `self.nan_detected = True`.
+**What it does:** After each epoch, checks whether `train_loss` or `val_loss` is non-finite (`NaN` or `Inf`). If so, sets `self.nan_detected = True`. Independently, `Trainer.train_epoch` checks every batch loss and ends the epoch *before* `backward()`/`step()` when it is non-finite, so a NaN gradient never reaches the weights. `LatestModelCallback` and `CheckpointCallback` skip non-finite epochs, and `run()` writes `model.pt` from the last finite epoch in `latest_model.pt`.
 
 **When it fires:** `on_epoch_end`
 
-**Why it matters:** NaN losses are silent killers. Without detection, training simply continues, logging `nan` to W&B, and you only discover the failure when you look at the results. With this callback, training halts immediately and the run returns `val_loss = inf`, which Optuna will correctly treat as a failed trial.
+**Why it matters:** NaN losses are silent killers. Without detection, training simply continues, logging `nan` to W&B, and you only discover the failure when you look at the results. With this callback, training halts immediately and the run returns `val_loss = inf`, which Optuna will correctly treat as a failed trial. In HPO mode the `PrunerCallback` usually prunes the trial first, because a non-finite reported value always triggers pruning.
 
 **Hook used:** After `nan_detected` is set, `Trainer.train()` checks all callbacks and breaks the epoch loop if any `NaNDetectionCallback` has `nan_detected = True`.
 
@@ -88,9 +88,9 @@ Trainer.val_epoch()
 
 ### 3. `GradientMonitorCallback` — priority 12
 
-**What it does:** After each training batch, computes the L2 norm of all parameter gradients. Tracks the per-epoch maximum. Warns to the console if a batch's norm exceeds `warn_threshold` (default: `1e4`). Stores the epoch's maximum norm in `trainer._max_grad_norm`.
+**What it does:** Tracks the total gradient L2 norm of every optimizer step. The `Trainer` records it on device (after AMP unscaling, before clipping) in `trainer.step_grad_norms`. At epoch end the callback syncs **once**, stores the epoch maximum in `trainer._max_grad_norm`, and warns if any step exceeded `warn_threshold` (default: `1e4`). Previously this took one host sync per parameter per step. Trainers without `step_grad_norms` fall back to computing the norm in `on_train_step_end`, still on device.
 
-**When it fires:** `on_train_epoch_begin` (reset state), `on_train_step_end` (compute norm), `on_epoch_end` (store result)
+**When it fires:** `on_train_epoch_begin` (reset state), `on_train_step_end` (fallback only), `on_epoch_end` (sync + store result)
 
 **Why it matters:** Gradient explosion is hard to diagnose from loss curves alone — loss may not go NaN immediately, or may oscillate suspiciously. Monitoring gradient norms gives you an early warning and a continuous signal that W&B can visualize. It also provides data for diagnosing whether a learning rate is too high.
 
@@ -150,11 +150,11 @@ Also prints a compact summary to the console every 10 epochs.
 
 ### 7. `PrunerCallback` — priority 85
 
-**What it does:** After each validation, reports the current `val_loss` to the Optuna pruner. If the pruner signals `should_prune()`, raises `optuna.TrialPruned`.
+**What it does:** After each validation, records `val_loss` with `trial.report(value, step=seed_index * epochs + epoch)`. With a template pruner (`PFLPruner`) it calls `pruner.report(...)` / `pruner.should_prune()`; with a native `optuna.pruners.*` pruner it calls `trial.should_prune()`. Raises `optuna.TrialPruned` when pruning is signalled.
 
 **When it fires:** `on_val_end`
 
-**Why it matters:** Optuna pruning cuts unpromising trials early during HPO, saving significant compute. This callback is only added to the callback list when a `pruner` and `trial` object are present (i.e., during HPO, not during final training runs).
+**Why it matters:** Optuna pruning cuts unpromising trials early during HPO, saving significant compute. This callback is added whenever a `trial` is present (i.e., during HPO, not during final training runs), even without a pruner, so intermediate values are always stored.
 
 ---
 
@@ -164,7 +164,7 @@ Also prints a compact summary to the console every 10 epochs.
 
 **When it fires:** `on_val_end`
 
-**Why it matters:** Prevents wasted compute when a model has clearly converged. The `min_delta` threshold avoids stopping on noise — an improvement of `0.001%` does not reset the counter if `min_delta = 0.0001` (which is 0.01%).
+**Why it matters:** Prevents wasted compute when a model has clearly converged. The `min_delta` threshold is relative to `|best|`: in `min` mode a value counts as an improvement only if `value < best - min_delta * |best|` (strictly). An improvement of `0.001%` therefore does not reset the counter when `min_delta = 0.0001` (0.01%). Using `|best|` keeps this correct for negative losses such as NLL, and an exact tie is never an improvement, so a flat plateau still runs out of patience.
 
 **Configuration** (via `early_stopping_config` in `RunConfig`):
 ```yaml
@@ -181,7 +181,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 9. `CheckpointCallback` — priority 95
 
-**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `monitor` metric. Maintains a sliding window of the last `keep_last_k` periodic checkpoints to bound disk usage.
+**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `monitor` metric. Maintains a sliding window of the last `keep_last_k` periodic checkpoints (ordered numerically by epoch) to bound disk usage. Every checkpoint write is atomic (temp file + `os.replace`), so a crash mid-save never corrupts an existing file. `monitor` currently only supports `val_loss`; other values are rejected at config load.
 
 **When it fires:** `on_epoch_end`
 

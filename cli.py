@@ -111,10 +111,8 @@ def train(
 ):
     """Train a model using the given run configuration."""
     try:
-        from torch.utils.data import DataLoader
-
         from config import RunConfig, OptimizeConfig
-        from util import run
+        from util import run, build_dataloaders
 
         base_config = RunConfig.from_yaml(run_config)
 
@@ -122,8 +120,7 @@ def train(
             base_config = base_config.with_overrides(device=device)
 
         ds_train, ds_val = base_config.load_data()
-        dl_train = DataLoader(ds_train, batch_size=base_config.batch_size, shuffle=True)
-        dl_val = DataLoader(ds_val, batch_size=base_config.batch_size, shuffle=False)
+        dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)
 
         if optimize_config:
             if resume:
@@ -149,15 +146,21 @@ def train(
                 trial.set_user_attr("group_name", group_name)
 
                 return run(
-                    trial_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner
+                    trial_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner,
+                    objective=opt_config.objective,
                 )
 
-            study = opt_config.create_study(project=f"{base_config.project}_Opt")
+            study = opt_config.create_study(
+                project=f"{base_config.project}_Opt", pruner=pruner,
+            )
             study.optimize(
                 lambda trial: objective(
                     trial, base_config, opt_config, dl_train, dl_val
                 ),
                 n_trials=opt_config.trials,
+                # Config-dependent runtime failures (OOM, shape errors) become FAIL
+                # trials; other exceptions (bugs) propagate and stop the study.
+                catch=(RuntimeError,),
             )
 
             console.print("\n[bold green]Best trial:[/bold green]")

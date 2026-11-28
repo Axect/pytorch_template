@@ -433,7 +433,7 @@ For each existing YAML config file:
 
 ---
 
-## M10: Resume from latest_model.pt (v10 → current)
+## M10: Resume from latest_model.pt (v10 → v11)
 
 **Detect:**
 - `grep -c "def find_resume_checkpoint" "$TEMPLATE_DIR/checkpoint.py"` returns non-zero in the latest template, but zero in the user's project, OR
@@ -514,6 +514,250 @@ After migration:
 - `checkpoint_config.enabled` continues to gate `best.pt` and periodic `checkpoint_epoch_*.pt` snapshots; the redundant `latest.pt` (formerly written by `CheckpointManager`) is gone
 - `python -m cli train <config> --resume` (or `python main.py --run_config <config> --resume`) resumes each non-completed seed from its `latest_model.pt`; a config-hash mismatch raises `ValueError` to prevent silently resuming with a changed config
 - HPO mode ignores `--resume` (per-trial group names embed `[trial.number]`, so per-trial resume isn't meaningful — the seed-level skip via `SeedManifest` already handles trial-level resumption when re-running a study)
+
+---
+
+## M11: Training Correctness Fixes (v11 → v12)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "def discard_trial" pruner.py`
+- `grep -c "def atomic_torch_save" checkpoint.py`
+- `grep -c "SUPPORTED_MONITORS" config.py`
+- `grep -c "resume_from_epoch" callbacks.py`
+
+This migration contains bug fixes only. No new features or config fields are added. Several fixes change observable behavior; see the summary at the end.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/checkpoint.py`:
+- Module-level helpers `_atomic_write(path, write_fn)` and `atomic_torch_save(obj, path)` (temp file in the same directory, then `os.replace`). Add `import re` and `import tempfile`.
+- `save_checkpoint` now calls `atomic_torch_save` instead of `torch.save`.
+- `SeedManifest.save` now writes through `_atomic_write`.
+- `CheckpointManager._epoch_of(path)` staticmethod; `_cleanup_old_checkpoints` sorts with `key=self._epoch_of` (numeric) instead of a plain `sorted()`.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/callbacks.py`:
+- Module-level helper `_losses_finite(train_loss, val_loss)`.
+- `NaNDetectionCallback.on_epoch_end` now uses `_losses_finite`, so it detects Inf as well as NaN.
+- `CheckpointCallback.on_epoch_end` and `LatestModelCallback.on_epoch_end` return early when losses are non-finite.
+- `EarlyStoppingCallback.on_val_end`: improvement is `value < best - min_delta*|best|` (min) / `value > best + min_delta*|best|` (max), a strict comparison.
+- `CSVLoggingCallback.__init__(csv_path, resume_from_epoch=None)` plus the new `_load_existing(resume_from_epoch)` method.
+
+### pruner.py
+
+**Action:** Modify existing file
+
+- Add `BasePruner.discard_trial(trial_id)` (removes the trial without recording it).
+- `PFLPruner._check_and_insert` skips non-finite `(loss, pfl)` pairs.
+- If the user has a custom `BasePruner` subclass that overrides `complete_trial`, it keeps working. Pruned/failed trials simply stop reaching `complete_trial`.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+- `Trainer.train_epoch`: compute `loss_val = loss.item()` once; if `not math.isfinite(loss_val)`, log and `return loss_val` **before** `zero_grad/backward/step`. Pass `loss=loss_val` to `on_train_step_end`.
+- `run()`:
+  - add `trial_finished = False` before the `try:` and set it to `True` after the seed loop;
+  - in `finally:` call `pruner.complete_trial(...)` only when `trial_finished`, otherwise `pruner.discard_trial(...)` (each guarded by `hasattr`);
+  - the generic `except Exception` branch now re-raises the original exception (after `wandb.finish(exit_code=1)`) instead of `raise optuna.TrialPruned()`;
+  - pass `resume_from_epoch=start_epoch if resumed_ckpt is not None else None` to `CSVLoggingCallback`;
+  - the `model.pt` save block: if `val_loss` is non-finite and `latest_model.pt` exists, load its `model_state_dict` first; save with `atomic_torch_save`;
+  - add `atomic_torch_save` to the `from checkpoint import (...)` line.
+
+### config.py
+
+**Action:** Modify existing file
+
+- Module-level `SUPPORTED_MONITORS = ("val_loss",)`.
+- `RunConfig.__post_init__`: reject `monitor` / `checkpoint_config.monitor` values not in `SUPPORTED_MONITORS`, and `checkpoint_config.mode` not in `("min", "max")`.
+- New `OptimizeConfig.__post_init__`: validate `metric` (in `SUPPORTED_MONITORS`) and `direction` (`minimize`/`maximize`).
+- `OptimizeConfig._create_sampler`: copy the kwargs dict (no mutation of `self.sampler`), and `setdefault("seed", self.seed)` when the sampler signature accepts `seed` (`inspect.signature`). Add `import inspect`.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- Add `catch=(RuntimeError,)` to `study.optimize(...)` in the HPO branch.
+
+### Tests
+
+Copy from `$TEMPLATE_DIR/tests/`: the new `tests/test_pruner.py`, plus the new test functions in `test_callbacks.py` (CSV resume, early-stopping sign/plateau, Inf detection, non-finite latest skip), `test_checkpoint.py` (numeric cleanup order, atomic save), `test_config.py` (monitor/metric validation, sampler seed), and `test_trainer.py` (error propagation, divergence keeps last finite weights).
+
+### Behavior summary (what users will notice)
+
+- Periodic checkpoint cleanup keeps the newest `keep_last_k` epochs even past epoch 9/99.
+- `--resume` keeps the existing `metrics.csv` history (rows for re-run epochs are dropped).
+- PFL pruning thresholds are no longer loosened by pruned trials; `n_startup_trials` now counts only completed trials.
+- Early stopping is correct for negative losses, and a flat plateau with `min_delta=0` now stops (previously it never did).
+- Training errors surface with their real type/traceback; in HPO they show up as `FAIL` trials (RuntimeError) or stop the study (other errors) instead of being reported as `PRUNED`.
+- Inf losses stop training like NaN; a diverging batch no longer updates the weights; `latest_model.pt`, `best.pt` and `model.pt` never contain non-finite-epoch weights.
+- HPO with the same `seed` is reproducible. Configs with `metric`/`monitor` other than `val_loss` now fail at load time instead of being silently ignored.
+- Checkpoint / `model.pt` / `seed_manifest.json` writes are atomic.
+
+---
+
+## M12: HPO Pruner Persistence + Optuna Reporting + Objective (v12 → v13)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "def sync_with_study" pruner.py`
+- `grep -c "step_offset" callbacks.py`
+- `grep -c "OBJECTIVES" util.py`
+
+### pruner.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/pruner.py`:
+- `BasePruner`: class attribute `STORAGE_ATTR = "pruner_seed_curves"`, methods `export_trial(trial_id)` and `sync_with_study(study)` (no-op in the base class).
+- `PFLPruner.__init__`: `target_epoch: Optional[int] = None`, plus a `_auto_target_epoch` attribute; new `set_max_epochs(epochs)` method and `effective_target_epoch` property. `_predict_final_loss` uses `effective_target_epoch`.
+- `PFLPruner.sync_with_study(study)`: rebuilds `top_pairs` / `completed_trials` from COMPLETE trials' `STORAGE_ATTR` user attribute.
+- `PFLPruner._compute_trial_metrics`: averages only over seeds that have reported values.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+Replace `PrunerCallback` with the template version: `__init__(pruner, trial, seed, step_offset=0)`. `on_val_end` always calls `trial.report(val_loss, step=step_offset + epoch)`, then uses `trial.should_prune()` for `optuna.pruners.BasePruner` instances and `pruner.report/should_prune` otherwise.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+- `predict_final_loss`: evaluate the fitted curve at `t = max_epochs - 1` (0-based final epoch).
+- New module-level `OBJECTIVES` and `best_val_loss_from_csv(csv_path)`.
+- `run(..., objective="final")`:
+  - validates `objective`;
+  - at registration, calls `pruner.set_max_epochs(run_config.epochs)` **before** `pruner.sync_with_study(trial.study)`, then `register_trial`;
+  - iterates `for seed_idx, seed in enumerate(seeds)` and adds `PrunerCallback(pruner, trial, seed, step_offset=seed_idx * run_config.epochs)` whenever `trial is not None` (even without a pruner);
+  - `manifest.mark_complete(seed, val_loss, metrics={"best_val_loss": ...})`;
+  - in `finally`, when the trial finished, stores `pruner.export_trial(...)` with `trial.set_user_attr(pruner.STORAGE_ATTR, ...)` before `complete_trial`;
+  - returns `manifest.get_mean("best_val_loss" if objective == "best" else "val_loss")`.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+- Add `SeedManifest.get_mean(key="val_loss")`. It falls back to `val_loss` for seeds recorded without that metric.
+
+### config.py
+
+**Action:** Modify existing file
+
+- `OptimizeConfig`: new field `objective: str = "final"`. `__post_init__` validates `objective` and rejects `PFLPruner` with `direction != "minimize"`.
+- `OptimizeConfig.create_study(project, pruner=None)`: attaches native `optuna.pruners.BasePruner` instances, otherwise `optuna.pruners.NopPruner()`. The sampler is created with `_create_sampler(seed_offset=self._existing_trial_count(storage))`, so a resumed study does not replay the proposals of its first run. (Without this, M11's seed forwarding makes a restarted TPE study re-propose identical parameters.)
+- `RunConfig.validate_semantics`: warns when `scheduler_config.total_steps != epochs` for `ExpHyperbolicLRScheduler` / `HyperbolicLRScheduler`.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- `create_study(project=..., pruner=pruner)`
+- `run(..., objective=<optimize config>.objective)` in the HPO objective.
+
+### configs
+
+- `configs/optimize_template.yaml`: add `objective: final` and comment out `target_epoch`.
+- **User optimize configs:** an explicit `target_epoch` is still honored. Recommend removing it so it follows `epochs`.
+
+### Tests
+
+Copy the new test functions from `$TEMPLATE_DIR/tests/test_pruner.py` (sync/persistence, intermediate values, native pruner, target epoch, averaging, objective) and `tests/test_config.py` (`total_steps` warning, objective validation).
+
+### Behavior summary
+
+- A restarted study, or a second worker on the same storage, keeps PFL pruning state instead of re-running the startup phase.
+- Optuna storage now contains intermediate values for every seed and epoch, at step `seed_idx * epochs + epoch`.
+- `optuna.pruners.*` can be used as the pruner. Previously this crashed with `AttributeError`.
+- With `target_epoch` unset, PFL predicts at the run's actual final epoch (previously a fixed 50).
+- `objective: best` is available. The default `final` keeps the old objective value.
+- `preflight` warns when `total_steps` != `epochs`.
+- A restarted seeded study proposes new parameters instead of repeating its first trials.
+
+---
+
+## M13: Training Options + Fast Data Path (v13 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "class TrainingConfig" config.py`
+- `grep -c "class FastTensorLoader" util.py`
+- `grep -c "step_grad_norms" util.py`
+
+All new options default to the previous behavior. With default settings, results are bit-identical to v13 (same `metrics.csv` losses and `model.pt`).
+
+### config.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/config.py`:
+- New dataclass `TrainingConfig`. Fields: `grad_clip_norm`, `grad_accum_steps`, `amp`, `exclude_bias_norm_from_weight_decay`, `compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`; class attribute `HASH_EXEMPT`.
+- `RunConfig.training_config: TrainingConfig` field (dict → dataclass conversion in `__post_init__`, plus validation of clip/accum/amp/num_workers).
+- `RunConfig.create_optimizer`: optional no-decay param group for `ndim < 2` params.
+- `RunConfig.gen_group_name`: appends `_gc_/_ga_/_amp_/_nwd_` suffixes only for non-default values.
+
+### provenance.py
+
+**Action:** Modify existing file
+
+- Add `_normalize_training_config(config_dict)` and call it in `compute_config_hash`. It drops `HASH_EXEMPT` fields, and drops the whole section when the rest are defaults. **Required:** without it, every existing run's hash changes and `--resume` refuses old checkpoints.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+Copy from `$TEMPLATE_DIR/util.py`:
+- `_AMP_DTYPES`, `make_grad_scaler(amp, device)`.
+- `Trainer`:
+  - new constructor kwargs `grad_clip_norm`, `grad_accum_steps`, `amp`, `scaler`;
+  - new methods `_autocast`, `_grads`, `_optimizer_step`;
+  - the rewritten `train_epoch` (accumulation with true group size, scaler, `step_grad_norms`) and `val_epoch` (device-side float64 accumulation, one sync).
+  - **If the user customized `train_epoch`**, port only these pieces: the `_optimizer_step()` call (which replaces `zero_grad/backward/step`), the `_autocast()` context, and `self.step_grad_norms = []` at the start of the epoch.
+- `_resolve_tensor_dataset`, `FastTensorLoader`, `_seed_worker`, `build_dataloaders(run_config, ds_train, ds_val)`.
+- `run()`:
+  - read `tc = run_config.training_config`;
+  - `torch.use_deterministic_algorithms` when `tc.deterministic`;
+  - create `scaler = make_grad_scaler(tc.amp, device)` **before** `load_checkpoint(..., scaler=scaler)`;
+  - `model.compile()` when `tc.compile`;
+  - pass `grad_clip_norm/grad_accum_steps/amp/scaler` to `Trainer`.
+- Add `import contextlib`.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+- Replace `GradientMonitorCallback` (it consumes `trainer.step_grad_norms` and syncs once per epoch; device-side fallback for trainers without that attribute).
+- Add the `_trainer_scaler(trainer)` helper; `CheckpointCallback` and `LatestModelCallback` pass `scaler=_trainer_scaler(trainer)`.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+- `build_checkpoint_dict`, `save_checkpoint`, `load_checkpoint`, `CheckpointManager.save_checkpoint/load_checkpoint/maybe_save` take `scaler=None`. When given, `scaler_state_dict` is saved and restored.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- Replace the two `DataLoader(...)` lines in the `train` path with `dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)` (import from `util`).
+
+### configs
+
+- `configs/run_template.yaml` gains a documented `training_config:` section. **User configs:** no change required (the section is optional).
+
+### Tests
+
+Copy `$TEMPLATE_DIR/tests/test_training_options.py`.
+
+### Behavior summary
+
+- Host syncs per epoch drop from about (#params+1)×steps to about steps+2. In the template config, measured `.item()` calls went from 363 to 34 per epoch.
+- For tensor datasets, `FastTensorLoader` removes per-sample Python indexing (template run, CPU: about 24% faster end to end) with identical batches.
+- New opt-in options: gradient clipping, gradient accumulation, bf16/fp16 AMP (scaler state is checkpointed), no-decay groups for bias/norm, `torch.compile`, DataLoader workers/pinning, deterministic algorithms.
+- Existing runs keep their config hash and group name.
 
 ---
 

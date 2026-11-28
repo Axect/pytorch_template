@@ -69,11 +69,28 @@ All fields are required unless a default is shown.
 | `early_stopping_config` | `EarlyStoppingConfig` | disabled | Early stopping settings (see below) |
 | `checkpoint_config` | `CheckpointConfig` | disabled | Checkpoint saving settings (see below) |
 | `monitor` | `str` | `"val_loss"` | Metric to track for best-model selection |
-| `logging` | `str` | `"wandb"` | `"wandb"` for W&B logging, `"tui"` for agent-friendly terminal logging |
+| `wandb` | `bool` | `True` | W&B logging on/off (terminal TUI logging is always on) |
+| `training_config` | `TrainingConfig` | plain fp32 loop | Training-loop options (see below) |
 
-**`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`).
+**`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`; relative to `|best|`).
 
-**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`), `mode` (`"min"`/`"max"`, default `"min"`).
+**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`; only `val_loss` is supported, other values raise `ValueError`), `mode` (`"min"`/`"max"`, default `"min"`).
+
+**`TrainingConfig` sub-fields** (every default reproduces the plain loop bit-for-bit):
+
+| Field | Default | Effect |
+|---|---|---|
+| `grad_clip_norm` | `null` | Clip the total gradient L2 norm before each optimizer step. The recorded/logged `max_grad_norm` is the norm *before* clipping |
+| `grad_accum_steps` | `1` | Accumulate gradients over k micro-batches per optimizer step. The loss is divided by the true group size, so an incomplete last group is weighted correctly. The scheduler still steps once per epoch |
+| `amp` | `none` | `bf16` or `fp16` autocast for forward + loss (train and val). `fp16` uses a `torch.amp.GradScaler`, whose state is saved in every checkpoint and restored on `--resume` |
+| `exclude_bias_norm_from_weight_decay` | `false` | Parameters with `ndim < 2` (biases, norm scales) get `weight_decay: 0` (only when `optimizer_config.weight_decay` is set) |
+| `compile` | `false` | `model.compile()` (in place; `state_dict` keys unchanged) |
+| `num_workers` | `0` | DataLoader workers (seeded per worker from torch's RNG) |
+| `pin_memory` | `null` | `null` = pin when `device` is CUDA |
+| `deterministic` | `false` | `torch.use_deterministic_algorithms(True, warn_only=True)` |
+| `fast_tensor_loader` | `true` | For `TensorDataset`s (and `Subset`s of them) with `num_workers: 0`, gather each batch with one index op instead of per-sample Python. It produces the same batches and the same RNG consumption as `DataLoader` |
+
+**Resume compatibility.** The speed-only fields (`compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`) are excluded from the config hash. When the remaining fields are at their defaults, the whole section is excluded. Configs written before `training_config` existed therefore keep their hash and remain resumable. Non-default optimization-relevant fields are also appended to the group name (e.g. `_gc_1.0000e+00_amp_bf16`), so such a run is not mistaken for an already-completed one.
 
 ### Frozen configs and `with_overrides()`
 
@@ -132,6 +149,7 @@ trials: 20
 seed: 42
 metric: val_loss
 direction: minimize
+objective: final        # 'final' (last epoch) or 'best' (lowest val_loss per seed)
 
 sampler:
   name: optuna.samplers.TPESampler
@@ -144,7 +162,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 10
     top_k: 10
-    target_epoch: 50
+    # target_epoch: 50   # default: run config epochs
 
 search_space:
   net_config:
@@ -176,9 +194,9 @@ search_space:
 
 **`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients.
 
-**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space.
+**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
 
-**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds.
+**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish feed the pruner's top-k statistics (`complete_trial`); pruned or failed trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
 
 ---
 

@@ -174,7 +174,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 5
     top_k: 10
-    target_epoch: 10        # Must match run.yaml epochs
+    # target_epoch: defaults to run.yaml epochs
 
 search_space:
   net_config:

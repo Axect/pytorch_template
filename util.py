@@ -16,6 +16,7 @@ from callbacks import (
 )
 from checkpoint import (
     CheckpointManager, SeedManifest, find_resume_checkpoint, load_checkpoint,
+    atomic_torch_save,
 )
 from provenance import save_provenance, compute_config_hash
 
@@ -23,6 +24,7 @@ import random
 import os
 import math
 import time
+import contextlib
 from math import pi
 
 
@@ -58,6 +60,115 @@ def load_data(n=10000, split_ratio=0.8, seed=42):
     return train_dataset, val_dataset
 
 
+def _seed_worker(worker_id: int):
+    """Seed numpy/random in DataLoader workers from torch's per-worker seed."""
+    worker_seed = torch.initial_seed() % 2**32
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def _resolve_tensor_dataset(dataset):
+    """Unwrap (nested) ``Subset``s down to a ``TensorDataset``.
+
+    Returns ``(tensors, index_map)`` where ``index_map`` maps positions in
+    ``dataset`` to rows of ``tensors`` (None = identity), or ``None`` if the
+    dataset is not tensor-backed.
+    """
+    from torch.utils.data import Subset, TensorDataset
+    index_map = None
+    while isinstance(dataset, Subset):
+        idx = torch.as_tensor(dataset.indices, dtype=torch.long)
+        index_map = idx if index_map is None else idx[index_map]
+        dataset = dataset.dataset
+    if isinstance(dataset, TensorDataset):
+        return dataset.tensors, index_map
+    return None
+
+
+class FastTensorLoader:
+    """Batched-indexing replacement for ``DataLoader`` over tensor datasets.
+
+    ``DataLoader`` fetches a ``TensorDataset``/``Subset`` one sample at a time
+    in Python and re-stacks the batch; this gathers each batch with a single
+    index operation. It reproduces ``DataLoader(shuffle=...)`` exactly: the
+    same global-RNG draws in the same order (iterator base seed, then the
+    ``RandomSampler`` seed + ``randperm``), hence identical batches, and
+    results identical to the plain ``DataLoader``.
+    """
+
+    num_workers = 0
+
+    def __init__(self, dataset, batch_size: int, shuffle: bool = False,
+                 pin_memory: bool = False):
+        resolved = _resolve_tensor_dataset(dataset)
+        if resolved is None:
+            raise TypeError("FastTensorLoader needs a TensorDataset (or Subset of one)")
+        tensors, index_map = resolved
+        if index_map is not None:
+            # Materialize the subset once; contiguous rows index faster.
+            tensors = tuple(t[index_map] for t in tensors)
+        if pin_memory:
+            tensors = tuple(t.pin_memory() for t in tensors)
+        self.dataset = dataset
+        self.tensors = tensors
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.pin_memory = pin_memory
+        self._n = len(dataset)
+
+    def __len__(self):
+        return math.ceil(self._n / self.batch_size)
+
+    def __iter__(self):
+        # DataLoader's iterator draws a base seed from the global RNG ...
+        torch.empty((), dtype=torch.int64).random_()
+        if self.shuffle:
+            # ... then RandomSampler draws its own seed and permutes.
+            seed = int(torch.empty((), dtype=torch.int64).random_().item())
+            generator = torch.Generator()
+            generator.manual_seed(seed)
+            order = torch.randperm(self._n, generator=generator)
+        else:
+            order = None
+        for start in range(0, self._n, self.batch_size):
+            if order is None:
+                yield tuple(t[start:start + self.batch_size] for t in self.tensors)
+            else:
+                idx = order[start:start + self.batch_size]
+                yield tuple(t[idx] for t in self.tensors)
+
+
+def build_dataloaders(run_config: RunConfig, ds_train, ds_val):
+    """DataLoaders for ``run()`` using ``run_config.training_config``.
+
+    Tensor-backed datasets use :class:`FastTensorLoader` (same batches,
+    no per-sample Python) unless ``fast_tensor_loader`` is off or workers are
+    requested. ``pin_memory=None`` means: pin when training on CUDA. Worker
+    processes are seeded from torch's RNG, which ``set_seed`` controls.
+    """
+    tc = run_config.training_config
+    pin = tc.pin_memory
+    if pin is None:
+        pin = run_config.device.startswith("cuda")
+    if (tc.fast_tensor_loader and tc.num_workers == 0
+            and _resolve_tensor_dataset(ds_train) is not None
+            and _resolve_tensor_dataset(ds_val) is not None):
+        return (
+            FastTensorLoader(ds_train, run_config.batch_size, shuffle=True, pin_memory=pin),
+            FastTensorLoader(ds_val, run_config.batch_size, shuffle=False, pin_memory=pin),
+        )
+    common = dict(
+        batch_size=run_config.batch_size,
+        num_workers=tc.num_workers,
+        pin_memory=pin,
+        persistent_workers=tc.num_workers > 0,
+        worker_init_fn=_seed_worker if tc.num_workers > 0 else None,
+    )
+    dl_train = torch.utils.data.DataLoader(ds_train, shuffle=True, **common)
+    dl_val = torch.utils.data.DataLoader(ds_val, shuffle=False, **common)
+    return dl_train, dl_val
+
+
 def set_seed(seed: int):
     # random
     random.seed(seed)
@@ -74,8 +185,9 @@ def set_seed(seed: int):
 def predict_final_loss(losses, max_epochs):
     """Predict the final validation loss using shifted exponential decay.
 
-    Fits L(t) = a * exp(-b * t) + c to EMA-smoothed losses.
-    Returns the predicted raw loss value at max_epochs.
+    Fits L(t) = a * exp(-b * t) + c to EMA-smoothed losses, where t is the
+    0-based epoch index of ``losses``. Returns the predicted raw loss value
+    at the last epoch of a ``max_epochs``-long run (t = max_epochs - 1).
     Works with positive and negative losses.
     """
     n = len(losses)
@@ -127,7 +239,8 @@ def predict_final_loss(losses, max_epochs):
     a = d12 / denom
     c = y1 - a * np.exp(-b * t1)
 
-    predicted = a * np.exp(-b * max_epochs) + c
+    t_final = float(max_epochs - 1)  # 0-based index of the final epoch
+    predicted = a * np.exp(-b * t_final) + c
 
     if np.isfinite(predicted):
         return float(predicted)
@@ -135,7 +248,33 @@ def predict_final_loss(losses, max_epochs):
     return float(ema[-1])
 
 
+_AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def make_grad_scaler(amp: str, device: str):
+    """GradScaler for fp16 autocast, else None (bf16/fp32 need no scaling)."""
+    if amp != "fp16":
+        return None
+    return torch.amp.GradScaler(torch.device(device).type)
+
+
 class Trainer:
+    """Epoch-based training loop.
+
+    Optional features (all off by default, reproducing the plain loop):
+      * ``grad_clip_norm`` — clip the total gradient L2 norm before each step.
+      * ``grad_accum_steps`` — accumulate gradients over k micro-batches; the
+        loss is divided by the true size of each group, so an incomplete last
+        group is weighted correctly.
+      * ``amp`` — ``"bf16"`` / ``"fp16"`` autocast for forward + loss; fp16
+        uses ``scaler`` (a ``torch.amp.GradScaler``), whose state is part of
+        every checkpoint.
+
+    The total gradient norm (after unscaling, before clipping) of each
+    optimizer step is kept on device in ``step_grad_norms`` for
+    ``GradientMonitorCallback`` — no per-parameter host syncs.
+    """
+
     def __init__(
         self,
         model,
@@ -144,6 +283,10 @@ class Trainer:
         criterion,
         callbacks=None,
         device="cpu",
+        grad_clip_norm: float | None = None,
+        grad_accum_steps: int = 1,
+        amp: str = "none",
+        scaler=None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -151,6 +294,13 @@ class Trainer:
         self.criterion = criterion
         self.device = device
         self.callbacks = callbacks if callbacks is not None else CallbackRunner()
+        self.grad_clip_norm = grad_clip_norm
+        self.grad_accum_steps = max(1, int(grad_accum_steps))
+        if amp not in ("none", "bf16", "fp16"):
+            raise ValueError(f"amp must be 'none', 'bf16' or 'fp16', got '{amp}'")
+        self.amp = amp
+        self.scaler = scaler if scaler is not None else make_grad_scaler(amp, device)
+        self.step_grad_norms: list[torch.Tensor] = []
         self._total_epochs = 0
         self._loss_prediction = None
         self._max_grad_norm: float | None = None
@@ -159,43 +309,112 @@ class Trainer:
     def step(self, x):
         return self.model(x)
 
+    def _autocast(self):
+        if self.amp == "none":
+            return contextlib.nullcontext()
+        return torch.autocast(
+            device_type=torch.device(self.device).type, dtype=_AMP_DTYPES[self.amp]
+        )
+
+    def _grads(self):
+        return [p.grad for p in self.model.parameters() if p.grad is not None]
+
+    def _optimizer_step(self):
+        if self.scaler is not None:
+            self.scaler.unscale_(self.optimizer)
+        grads = self._grads()
+        if grads:
+            if self.grad_clip_norm is not None:
+                norm = torch.nn.utils.clip_grad_norm_(
+                    [p for p in self.model.parameters() if p.grad is not None],
+                    self.grad_clip_norm, foreach=True,
+                )
+            else:
+                norm = torch.nn.utils.get_total_norm(grads, foreach=True)
+            # Overflowed fp16 steps (skipped by the scaler) report 0.
+            self.step_grad_norms.append(
+                torch.where(torch.isfinite(norm), norm, torch.zeros_like(norm)).detach()
+            )
+        if self.scaler is not None:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+
     def train_epoch(self, dl_train, epoch=None, total_epochs=None):
         self.model.train()
         self.callbacks.fire("on_train_epoch_begin", trainer=self, epoch=epoch)
+        self.step_grad_norms = []
         train_loss = 0
         total_size = 0
+        accum = self.grad_accum_steps
+        try:
+            n_batches = len(dl_train)
+        except TypeError:
+            n_batches = None  # iterable dataset: last partial group flushed below
+        non_blocking = torch.device(self.device).type == "cuda"
 
         # Create progress bar description
         desc = f"Epoch {epoch+1}/{total_epochs}" if epoch is not None and total_epochs is not None else "Training"
 
+        self.optimizer.zero_grad(set_to_none=True)
+        pending = 0  # micro-batches accumulated since the last optimizer step
         for batch_idx, (x, y) in enumerate(tqdm(dl_train, desc=desc, leave=False)):
-            x = x.to(self.device)
-            y = y.to(self.device)
-            y_pred = self.step(x)
-            loss = self.criterion(y_pred, y)
-            train_loss += loss.item() * x.shape[0]
+            x = x.to(self.device, non_blocking=non_blocking)
+            y = y.to(self.device, non_blocking=non_blocking)
+            with self._autocast():
+                y_pred = self.step(x)
+                loss = self.criterion(y_pred, y)
+            loss_val = loss.item()
+            if not math.isfinite(loss_val):
+                # Stop before backward/step so a NaN/Inf gradient never
+                # corrupts the weights; NaNDetectionCallback ends training.
+                tqdm.write(
+                    f"Non-finite training loss ({loss_val}) at batch {batch_idx}; "
+                    "skipping update and ending epoch"
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                return loss_val
+            train_loss += loss_val * x.shape[0]
             total_size += x.shape[0]
-            self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
-            self.callbacks.fire("on_train_step_end", trainer=self, batch_idx=batch_idx, loss=loss.item())
+
+            # Size of the accumulation group this batch belongs to.
+            group_start = (batch_idx // accum) * accum
+            group_size = accum if n_batches is None else min(accum, n_batches - group_start)
+            scaled = loss / group_size if group_size > 1 else loss
+            if self.scaler is not None:
+                self.scaler.scale(scaled).backward()
+            else:
+                scaled.backward()
+            pending += 1
+            if pending == group_size:
+                self._optimizer_step()
+                pending = 0
+            self.callbacks.fire("on_train_step_end", trainer=self, batch_idx=batch_idx, loss=loss_val)
+        if pending:
+            self._optimizer_step()  # leftover micro-batches (unsized loaders)
         train_loss /= total_size
         return train_loss
 
     def val_epoch(self, dl_val, epoch=None):
         self.model.eval()
         self.callbacks.fire("on_val_begin", trainer=self, epoch=epoch)
-        val_loss = 0
+        # Accumulate on device (float64, same arithmetic as the previous
+        # Python-float sum) and sync once at the end instead of per batch.
+        val_loss = torch.zeros((), dtype=torch.float64, device=self.device)
         total_size = 0
+        non_blocking = torch.device(self.device).type == "cuda"
         with torch.inference_mode():
             for x, y in tqdm(dl_val, desc="Validation", leave=False):
-                x = x.to(self.device)
-                y = y.to(self.device)
-                y_pred = self.step(x)
-                loss = self.criterion(y_pred, y)
-                val_loss += loss.item() * x.shape[0]
+                x = x.to(self.device, non_blocking=non_blocking)
+                y = y.to(self.device, non_blocking=non_blocking)
+                with self._autocast():
+                    y_pred = self.step(x)
+                    loss = self.criterion(y_pred, y)
+                val_loss += loss.detach().double() * x.shape[0]
                 total_size += x.shape[0]
-        val_loss /= total_size
+        val_loss = val_loss.item() / total_size
         self.callbacks.fire("on_val_end", trainer=self, epoch=epoch, val_loss=val_loss, metrics={})
         return val_loss
 
@@ -242,10 +461,43 @@ class Trainer:
         return val_loss
 
 
+OBJECTIVES = ("final", "best")
+
+
+def best_val_loss_from_csv(csv_path: str) -> float:
+    """Lowest finite ``val_loss`` recorded in a run's ``metrics.csv``.
+
+    Returns ``inf`` if the file is missing or holds no finite value.
+    """
+    import csv
+    best = math.inf
+    if not os.path.exists(csv_path):
+        return best
+    with open(csv_path, newline="") as f:
+        for row in csv.DictReader(f):
+            try:
+                value = float(row["val_loss"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                best = min(best, value)
+    return best
+
+
 def run(
     run_config: RunConfig, dl_train, dl_val, group_name=None, trial=None, pruner=None,
-    resume: bool = False,
+    resume: bool = False, objective: str = "final",
 ):
+    """Train every seed of ``run_config`` and return the seed-averaged objective.
+
+    Args:
+        objective: ``"final"`` — val_loss of the last trained epoch (default;
+            unbiased, matches what a re-run produces). ``"best"`` — lowest
+            val_loss over the epochs of each seed (pairs with early stopping;
+            a diverged seed still counts as ``inf``).
+    """
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}, got '{objective}'")
     project = run_config.project
     device = run_config.device
     seeds = run_config.seeds
@@ -258,9 +510,17 @@ def run(
         os.makedirs(group_path)
     run_config.to_yaml(f"{group_path}/config.yaml")
 
-    # Register trial at the beginning if pruner exists
-    if pruner is not None and trial is not None and hasattr(pruner, "register_trial"):
-        pruner.register_trial(trial.number)
+    # Register trial at the beginning if pruner exists. Pruner state is
+    # rebuilt from the study storage first, so it is consistent across a
+    # restarted study and across parallel workers sharing the storage.
+    if pruner is not None and trial is not None:
+        # set_max_epochs first: sync_with_study recomputes PFLs with it.
+        if hasattr(pruner, "set_max_epochs"):
+            pruner.set_max_epochs(run_config.epochs)
+        if hasattr(pruner, "sync_with_study") and getattr(trial, "study", None) is not None:
+            pruner.sync_with_study(trial.study)
+        if hasattr(pruner, "register_trial"):
+            pruner.register_trial(trial.number)
 
     # Create seed manifest for multi-seed resume support
     manifest = SeedManifest(group_path)
@@ -268,19 +528,24 @@ def run(
     # Create criterion from config
     criterion = run_config.create_criterion()
     use_wandb = run_config.wandb
+    trial_finished = False  # True only if every seed ran to completion
 
     try:
-        for seed in seeds:
+        for seed_idx, seed in enumerate(seeds):
             # Skip already-completed seeds
             if manifest.is_complete(seed):
                 tqdm.write(f"Seed {seed} already complete, skipping")
                 continue
 
             set_seed(seed)
+            tc = run_config.training_config
+            if tc.deterministic:
+                torch.use_deterministic_algorithms(True, warn_only=True)
 
             model = run_config.create_model().to(device)
             optimizer = run_config.create_optimizer(model)
             scheduler = run_config.create_scheduler(optimizer)
+            scaler = make_grad_scaler(tc.amp, device)
 
             run_name = f"{seed}"
             run_path = f"{group_path}/{run_name}"
@@ -297,7 +562,7 @@ def run(
                 if ckpt_path is not None:
                     resumed_ckpt = load_checkpoint(
                         ckpt_path, model, optimizer, scheduler,
-                        device=device, config_hash=config_hash,
+                        device=device, config_hash=config_hash, scaler=scaler,
                     )
                     start_epoch = int(resumed_ckpt["epoch"]) + 1
                     tqdm.write(
@@ -331,7 +596,10 @@ def run(
             if use_wandb:
                 callbacks_list.append(WandbLoggingCallback())
             # Always-on callbacks: CSV logging + latest full-state checkpoint
-            callbacks_list.append(CSVLoggingCallback(f"{run_path}/metrics.csv"))
+            callbacks_list.append(CSVLoggingCallback(
+                f"{run_path}/metrics.csv",
+                resume_from_epoch=start_epoch if resumed_ckpt is not None else None,
+            ))
 
             early_stopping_cb = None
             if run_config.early_stopping_config and run_config.early_stopping_config.enabled:
@@ -345,8 +613,12 @@ def run(
                         resumed_ckpt["early_stopping_state"]
                     )
                 callbacks_list.append(early_stopping_cb)
-            if pruner is not None and trial is not None:
-                callbacks_list.append(PrunerCallback(pruner, trial, seed))
+            if trial is not None:
+                # Reports to Optuna every epoch (global step = seed_idx * epochs
+                # + epoch) and applies the pruner, if any.
+                callbacks_list.append(PrunerCallback(
+                    pruner, trial, seed, step_offset=seed_idx * run_config.epochs,
+                ))
 
             # CheckpointManager controls best.pt + periodic snapshots (opt-in).
             ckpt_manager = None
@@ -371,6 +643,10 @@ def run(
 
             callback_runner = CallbackRunner(callbacks_list)
 
+            if tc.compile:
+                # In-place: state_dict keys stay unchanged (no "_orig_mod.").
+                model.compile()
+
             trainer = Trainer(
                 model,
                 optimizer,
@@ -378,6 +654,10 @@ def run(
                 criterion=criterion,
                 callbacks=callback_runner,
                 device=device,
+                grad_clip_norm=tc.grad_clip_norm,
+                grad_accum_steps=tc.grad_accum_steps,
+                amp=tc.amp,
+                scaler=scaler,
             )
 
             start_time = time.time()
@@ -397,14 +677,38 @@ def run(
             ):
                 val_loss = float(resumed_ckpt["val_loss"])
 
-            # Save model & configs
-            torch.save(model.state_dict(), f"{run_path}/model.pt")
+            # Save model & configs. If training diverged (non-finite loss),
+            # the in-memory weights may be corrupt: save the last finite
+            # epoch from latest_model.pt instead (it skips non-finite epochs).
+            diverged = math.isinf(val_loss) or math.isnan(val_loss)
+            latest_path = f"{run_path}/latest_model.pt"
+            if diverged and os.path.exists(latest_path):
+                good = torch.load(latest_path, map_location=device, weights_only=False)
+                model.load_state_dict(good["model_state_dict"])
+                tqdm.write(
+                    f"Seed {seed} diverged; model.pt holds the last finite "
+                    f"epoch ({good['epoch']})"
+                )
+            if not diverged or os.path.exists(latest_path):
+                atomic_torch_save(model.state_dict(), f"{run_path}/model.pt")
+            else:
+                tqdm.write(
+                    f"Seed {seed} diverged before any finite epoch; "
+                    "model.pt not written"
+                )
 
             # Save provenance
             save_provenance(run_path, run_config, model, device, start_time, end_time)
 
-            # Mark seed as complete
-            manifest.mark_complete(seed, val_loss)
+            # Mark seed as complete. best_val_loss comes from the full CSV
+            # history (kept across --resume); a diverged seed stays inf.
+            best_val_loss = (
+                best_val_loss_from_csv(f"{run_path}/metrics.csv")
+                if math.isfinite(val_loss) else math.inf
+            )
+            manifest.mark_complete(
+                seed, val_loss, metrics={"best_val_loss": best_val_loss},
+            )
 
             if use_wandb:
                 wandb.finish()
@@ -413,26 +717,38 @@ def run(
             if math.isinf(val_loss):
                 break
 
+        trial_finished = True
+
     except optuna.TrialPruned:
         if use_wandb:
             wandb.finish()
         raise
     except Exception as e:
-        tqdm.write(f"Runtime error during training: {e}")
+        # Re-raise the original error so the real traceback is visible.
+        # In HPO mode, study.optimize(catch=(RuntimeError,)) records
+        # config-dependent failures (e.g. CUDA OOM) as FAIL trials and
+        # continues; programming errors still stop the study.
+        tqdm.write(f"Error during training: {type(e).__name__}: {e}")
         if use_wandb:
-            wandb.finish()
-        raise optuna.TrialPruned()
+            wandb.finish(exit_code=1)
+        raise
     finally:
-        # Call trial_finished only once after all seeds are done
-        if (
-            pruner is not None
-            and trial is not None
-            and hasattr(pruner, "complete_trial")
-        ):
-            pruner.complete_trial(trial.number)
+        # Notify the pruner once per trial. Only trials whose seeds all ran
+        # to the end feed the pruner's statistics; pruned/failed trials are
+        # discarded so their truncated loss curves don't skew the threshold.
+        if pruner is not None and trial is not None:
+            if trial_finished and hasattr(pruner, "export_trial"):
+                curves = pruner.export_trial(trial.number)
+                if curves:
+                    trial.set_user_attr(pruner.STORAGE_ATTR, curves)
+            if trial_finished and hasattr(pruner, "complete_trial"):
+                pruner.complete_trial(trial.number)
+            elif not trial_finished and hasattr(pruner, "discard_trial"):
+                pruner.discard_trial(trial.number)
 
-    complete_count = manifest.get_complete_count()
-    return manifest.get_total_loss() / (complete_count if complete_count > 0 else 1)
+    if objective == "best":
+        return manifest.get_mean("best_val_loss")
+    return manifest.get_mean("val_loss")
 
 
 # ┌──────────────────────────────────────────────────────────┐

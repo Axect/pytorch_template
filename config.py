@@ -3,6 +3,7 @@ import copy
 import optuna
 import yaml
 import importlib
+import inspect
 
 
 # ── Duplicate-key-detecting YAML loader ──────────────────────────────────────
@@ -28,6 +29,9 @@ _DuplicateKeyLoader.add_constructor(
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
 
+# Metrics the training loop actually reports (see util.run / callbacks).
+SUPPORTED_MONITORS = ("val_loss",)
+
 @dataclass
 class EarlyStoppingConfig:
     enabled: bool = False
@@ -44,6 +48,25 @@ class CheckpointConfig:
     save_best: bool = True
     monitor: str = "val_loss"
     mode: str = "min"
+
+
+@dataclass
+class TrainingConfig:
+    """Training-loop options. Every default reproduces the original loop."""
+    grad_clip_norm: float | None = None   # clip total grad L2 norm (None = off)
+    grad_accum_steps: int = 1             # micro-batches per optimizer step
+    amp: str = "none"                     # "none" | "bf16" | "fp16" (autocast)
+    exclude_bias_norm_from_weight_decay: bool = False  # ndim<2 params -> wd 0
+    compile: bool = False                 # model.compile() (torch.compile)
+    num_workers: int = 0                  # DataLoader workers
+    pin_memory: bool | None = None        # None = auto (True on CUDA)
+    deterministic: bool = False           # torch.use_deterministic_algorithms
+    fast_tensor_loader: bool = True       # batched indexing for TensorDataset
+
+    # Fields that only affect speed/reproducibility mechanics, not the
+    # optimization itself; excluded from the resume config hash.
+    HASH_EXEMPT = ("compile", "num_workers", "pin_memory", "deterministic",
+                   "fast_tensor_loader")
 
 
 @dataclass
@@ -70,6 +93,9 @@ class RunConfig:
     )
     monitor: str = "val_loss"
     wandb: bool = True
+    training_config: TrainingConfig = field(
+        default_factory=lambda: TrainingConfig()
+    )
 
     def __post_init__(self):
         # ── Convert dicts to dataclass instances ──
@@ -81,6 +107,8 @@ class RunConfig:
             self.checkpoint_config = CheckpointConfig(
                 **self.checkpoint_config
             )
+        if isinstance(self.training_config, dict):
+            self.training_config = TrainingConfig(**self.training_config)
 
         # ── Tier 1: Structural validation ──
         if self.epochs <= 0:
@@ -120,6 +148,31 @@ class RunConfig:
                     f"early_stopping mode must be 'min' or 'max', got "
                     f"'{self.early_stopping_config.mode}'"
                 )
+
+        # Only val_loss is produced by the training loop as a monitorable
+        # metric. Reject other values instead of silently ignoring them.
+        for label, value in [("monitor", self.monitor),
+                             ("checkpoint_config.monitor", self.checkpoint_config.monitor)]:
+            if value not in SUPPORTED_MONITORS:
+                raise ValueError(
+                    f"{label} must be one of {SUPPORTED_MONITORS}, got '{value}' "
+                    "(other metrics are not wired into the training loop yet)"
+                )
+        if self.checkpoint_config.mode not in ("min", "max"):
+            raise ValueError(
+                f"checkpoint_config mode must be 'min' or 'max', got "
+                f"'{self.checkpoint_config.mode}'"
+            )
+
+        tc = self.training_config
+        if tc.grad_clip_norm is not None and tc.grad_clip_norm <= 0:
+            raise ValueError(f"grad_clip_norm must be > 0 or null, got {tc.grad_clip_norm}")
+        if not isinstance(tc.grad_accum_steps, int) or tc.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be an int >= 1, got {tc.grad_accum_steps}")
+        if tc.amp not in ("none", "bf16", "fp16"):
+            raise ValueError(f"amp must be 'none', 'bf16' or 'fp16', got '{tc.amp}'")
+        if tc.num_workers < 0:
+            raise ValueError(f"num_workers must be >= 0, got {tc.num_workers}")
 
         # ── Freeze the config ──
         object.__setattr__(self, '_frozen', True)
@@ -185,6 +238,13 @@ class RunConfig:
         if scheduler_class in ("ExpHyperbolicLRScheduler", "HyperbolicLRScheduler"):
             total_steps = self.scheduler_config.get("total_steps")
             upper_bound = self.scheduler_config.get("upper_bound")
+            if total_steps is not None and total_steps != self.epochs:
+                # The scheduler is stepped once per epoch, so total_steps is
+                # the number of epochs the LR curve is laid out over.
+                issues.append(
+                    f"scheduler total_steps ({total_steps}) != epochs ({self.epochs}) "
+                    f"for {scheduler_class} (scheduler steps once per epoch)"
+                )
             if total_steps is not None and upper_bound is not None:
                 if upper_bound < total_steps:
                     issues.append(
@@ -240,7 +300,19 @@ class RunConfig:
         module_name, class_name = self.optimizer.rsplit(".", 1)
         module = importlib.import_module(module_name)
         optimizer_class = getattr(module, class_name)
-        return optimizer_class(model.parameters(), **self.optimizer_config)
+        params = model.parameters()
+        if (self.training_config.exclude_bias_norm_from_weight_decay
+                and self.optimizer_config.get("weight_decay", 0)):
+            # Biases and norm-layer scales (ndim < 2) get no weight decay.
+            decay, no_decay = [], []
+            for p in model.parameters():
+                if p.requires_grad:
+                    (decay if p.ndim >= 2 else no_decay).append(p)
+            params = [
+                {"params": decay},
+                {"params": no_decay, "weight_decay": 0.0},
+            ]
+        return optimizer_class(params, **self.optimizer_config)
 
     def create_scheduler(self, optimizer):
         scheduler_module, scheduler_class = self.scheduler.rsplit(".", 1)
@@ -271,6 +343,16 @@ class RunConfig:
         name += f"_{abbreviate(self.scheduler.split('.')[-1])}"
         for k, v in self.scheduler_config.items():
             name += f"_{k[0]}_{v:.4e}" if isinstance(v, float) else f"_{k[0]}_{v}"
+        # Result-affecting training options get a suffix only when they differ
+        # from the defaults, so existing group names are unchanged but a run
+        # with e.g. amp/clipping is not mistaken for an already-completed one.
+        tc, default_tc = self.training_config, TrainingConfig()
+        abbrev = {"grad_clip_norm": "gc", "grad_accum_steps": "ga", "amp": "amp",
+                  "exclude_bias_norm_from_weight_decay": "nwd"}
+        for k, short in abbrev.items():
+            v = getattr(tc, k)
+            if v != getattr(default_tc, k):
+                name += f"_{short}_{v:.4e}" if isinstance(v, float) else f"_{short}_{v}"
         return name
 
     def gen_tags(self):
@@ -319,6 +401,29 @@ class OptimizeConfig:
     sampler: dict = field(default_factory=dict)
     pruner: dict = field(default_factory=dict)
     search_space: dict = field(default_factory=dict)
+    # Per-seed value the study optimizes: "final" (last epoch, default) or
+    # "best" (lowest val_loss over epochs; pairs with early stopping).
+    objective: str = "final"
+
+    def __post_init__(self):
+        if self.metric not in SUPPORTED_MONITORS:
+            raise ValueError(
+                f"metric must be one of {SUPPORTED_MONITORS}, got '{self.metric}' "
+                "(run() returns the seed-averaged val_loss)"
+            )
+        if self.direction not in ("minimize", "maximize"):
+            raise ValueError(
+                f"direction must be 'minimize' or 'maximize', got '{self.direction}'"
+            )
+        if self.objective not in ("final", "best"):
+            raise ValueError(
+                f"objective must be 'final' or 'best', got '{self.objective}'"
+            )
+        pruner_name = (self.pruner or {}).get("name", "")
+        if pruner_name.endswith("PFLPruner") and self.direction != "minimize":
+            raise ValueError(
+                "PFLPruner assumes a loss to minimize; use direction: minimize"
+            )
 
     @classmethod
     def from_yaml(cls, path):
@@ -330,13 +435,24 @@ class OptimizeConfig:
         with open(path, "w") as file:
             yaml.dump(asdict(self), file, sort_keys=False)
 
-    def _create_sampler(self):
+    def _create_sampler(self, seed_offset: int = 0):
         module_name, class_name = self.sampler["name"].rsplit(".", 1)
         module = importlib.import_module(module_name)
         sampler_class = getattr(module, class_name)
-        sampler_kwargs = self.sampler.get("kwargs", {})
+        # Copy so we never mutate the loaded config dict.
+        sampler_kwargs = dict(self.sampler.get("kwargs") or {})
         if class_name == "GridSampler":
             sampler_kwargs["search_space"] = self.grid_search_space()
+        # Forward the top-level `seed` for reproducible HPO unless the
+        # sampler kwargs set one explicitly. `seed_offset` (= number of trials
+        # already in a resumed study) keeps a restarted study from replaying
+        # the exact same proposals while staying deterministic.
+        try:
+            accepts_seed = "seed" in inspect.signature(sampler_class).parameters
+        except (TypeError, ValueError):
+            accepts_seed = False
+        if accepts_seed:
+            sampler_kwargs.setdefault("seed", self.seed + seed_offset)
         return sampler_class(**sampler_kwargs)
 
     def create_pruner(self):
@@ -348,15 +464,42 @@ class OptimizeConfig:
         pruner_kwargs = self.pruner.get("kwargs", {})
         return pruner_class(**pruner_kwargs)
 
-    def create_study(self, project):
-        sampler = self._create_sampler()
+    def _existing_trial_count(self, storage: str) -> int:
+        """Number of trials already stored for this study (0 if new)."""
+        try:
+            summaries = optuna.get_all_study_summaries(
+                storage, include_best_trial=False
+            )
+        except Exception:
+            return 0
+        for summary in summaries:
+            if summary.study_name == self.study_name:
+                return summary.n_trials
+        return 0
+
+    def create_study(self, project, pruner=None):
+        """Create (or load) the study.
+
+        A native Optuna pruner (``optuna.pruners.*``) is attached to the study
+        so ``trial.should_prune()`` works; template pruners (``PFLPruner``)
+        are driven by ``run()`` instead and are not passed to Optuna.
+        """
+        storage = f"sqlite:///{project}.db"
+        sampler = self._create_sampler(
+            seed_offset=self._existing_trial_count(storage)
+        )
         study = {
             "study_name": self.study_name,
-            "storage": f"sqlite:///{project}.db",
+            "storage": storage,
             "sampler": sampler,
             "direction": self.direction,
             "load_if_exists": True,
         }
+        if isinstance(pruner, optuna.pruners.BasePruner):
+            study["pruner"] = pruner
+        else:
+            # Template pruners decide themselves; keep Optuna from pruning.
+            study["pruner"] = optuna.pruners.NopPruner()
         return optuna.create_study(**study)
 
     def suggest_params(self, trial):

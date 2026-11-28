@@ -20,6 +20,7 @@ from callbacks import (
     EarlyStoppingCallback,
     LossPredictionCallback,
     LatestModelCallback,
+    CSVLoggingCallback,
 )
 from config import default_run_config
 
@@ -89,6 +90,14 @@ def test_nan_detection():
     assert cb.nan_detected
 
 
+def test_inf_detection():
+    """Inf losses are caught too, not only NaN."""
+    cb = NaNDetectionCallback()
+    cb.on_epoch_end(trainer=MagicMock(), epoch=0, train_loss=0.5,
+                    val_loss=float("inf"), metrics={})
+    assert cb.nan_detected
+
+
 # ---------------------------------------------------------------------------
 # Early stopping
 # ---------------------------------------------------------------------------
@@ -118,6 +127,45 @@ def test_early_stopping_improvement_resets():
     cb.on_val_end(trainer=trainer, epoch=3, val_loss=0.5, metrics={})
     assert cb.counter == 0
     assert not cb.should_stop
+
+
+@pytest.mark.parametrize("best,worse", [(-1.0, -0.99995), (1.0, 1.00005)])
+def test_early_stopping_worse_value_is_not_improvement(best, worse):
+    """A worse value never counts as improvement, for either sign (mode=min)."""
+    cb = EarlyStoppingCallback(patience=2, mode="min", min_delta=0.0001)
+    trainer = MagicMock()
+    cb.on_val_end(trainer=trainer, epoch=0, val_loss=best, metrics={})
+    cb.on_val_end(trainer=trainer, epoch=1, val_loss=worse, metrics={})
+    assert cb.best_value == best
+    assert cb.counter == 1
+
+
+def test_early_stopping_negative_improvement():
+    """Negative losses improve when they get more negative by > min_delta*|best|."""
+    cb = EarlyStoppingCallback(patience=2, mode="min", min_delta=0.01)
+    trainer = MagicMock()
+    cb.on_val_end(trainer=trainer, epoch=0, val_loss=-1.0, metrics={})
+    cb.on_val_end(trainer=trainer, epoch=1, val_loss=-1.005, metrics={})  # < 1%
+    assert cb.counter == 1
+    cb.on_val_end(trainer=trainer, epoch=2, val_loss=-1.02, metrics={})   # > 1%
+    assert cb.counter == 0 and cb.best_value == -1.02
+
+
+def test_early_stopping_mode_max_negative():
+    cb = EarlyStoppingCallback(patience=2, mode="max", min_delta=0.0001)
+    trainer = MagicMock()
+    cb.on_val_end(trainer=trainer, epoch=0, val_loss=-1.0, metrics={})
+    cb.on_val_end(trainer=trainer, epoch=1, val_loss=-1.00005, metrics={})  # worse
+    assert cb.counter == 1 and cb.best_value == -1.0
+
+
+def test_early_stopping_plateau_stops_with_zero_delta():
+    """With min_delta=0 an exact tie is not an improvement."""
+    cb = EarlyStoppingCallback(patience=3, mode="min", min_delta=0.0)
+    trainer = MagicMock()
+    for e in range(4):
+        cb.on_val_end(trainer=trainer, epoch=e, val_loss=0.5, metrics={})
+    assert cb.should_stop
 
 
 def test_early_stopping_state_dict():
@@ -190,3 +238,68 @@ def test_latest_model_callback_writes_full_checkpoint(tmp_path):
     assert "rng_states" in ckpt
     assert ckpt["epoch"] == 3
     assert ckpt["config_hash"] == "abc"
+
+
+# ---------------------------------------------------------------------------
+# CSV logging + resume
+# ---------------------------------------------------------------------------
+
+def _csv_trainer():
+    trainer = MagicMock()
+    trainer.optimizer.param_groups = [{"lr": 1e-3}]
+    trainer._max_grad_norm = None
+    trainer._overfit_gap_ratio = None
+    trainer._loss_prediction = None
+    return trainer
+
+
+def _read_epochs(path):
+    import csv
+    with open(path, newline="") as f:
+        return [int(r["epoch"]) for r in csv.DictReader(f)]
+
+
+def test_csv_logging_resume_keeps_history(tmp_path):
+    """Resuming keeps rows before start_epoch and drops rows to be re-run."""
+    path = str(tmp_path / "metrics.csv")
+    trainer = _csv_trainer()
+    cb = CSVLoggingCallback(path)
+    for e in range(5):  # epochs 0..4 logged, but checkpoint only reached epoch 2
+        cb.on_epoch_end(trainer, e, 1.0, 1.0, {})
+
+    resumed = CSVLoggingCallback(path, resume_from_epoch=3)
+    assert _read_epochs(path) == [0, 1, 2]  # stale rows 3, 4 dropped at once
+    for e in range(3, 6):
+        resumed.on_epoch_end(trainer, e, 1.0, 1.0, {})
+    assert _read_epochs(path) == [0, 1, 2, 3, 4, 5]
+
+
+def test_csv_logging_fresh_run_overwrites(tmp_path):
+    """Without resume_from_epoch an existing CSV is replaced."""
+    path = str(tmp_path / "metrics.csv")
+    trainer = _csv_trainer()
+    cb = CSVLoggingCallback(path)
+    for e in range(3):
+        cb.on_epoch_end(trainer, e, 1.0, 1.0, {})
+    fresh = CSVLoggingCallback(path)
+    fresh.on_epoch_end(trainer, 0, 1.0, 1.0, {})
+    assert _read_epochs(path) == [0]
+
+
+def test_latest_model_callback_skips_non_finite_epoch(tmp_path):
+    """A NaN epoch must not overwrite the last finite latest_model.pt."""
+    config = default_run_config()
+    model = config.create_model()
+    optimizer = config.create_optimizer(model)
+    scheduler = config.create_scheduler(optimizer)
+    save_path = str(tmp_path / "latest_model.pt")
+    cb = LatestModelCallback(save_path)
+    trainer = MagicMock()
+    trainer.model, trainer.optimizer, trainer.scheduler = model, optimizer, scheduler
+    trainer.callbacks.callbacks = []
+
+    cb.on_epoch_end(trainer=trainer, epoch=0, train_loss=0.1, val_loss=0.2, metrics={})
+    cb.on_epoch_end(trainer=trainer, epoch=1, train_loss=float("nan"),
+                    val_loss=0.2, metrics={})
+    ckpt = torch.load(save_path, map_location="cpu", weights_only=False)
+    assert ckpt["epoch"] == 0

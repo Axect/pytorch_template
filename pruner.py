@@ -47,6 +47,40 @@ class BasePruner:
                 self._current_trial = None
             del self._trials[trial_id]
 
+    def discard_trial(self, trial_id: int) -> None:
+        """Drop a trial that was pruned or failed without recording it.
+
+        Unlike :meth:`complete_trial`, this never feeds the trial into the
+        pruner's statistics, so an early-terminated trial (whose last loss
+        is an early-epoch value) cannot distort later pruning decisions.
+        """
+        if trial_id in self._trials:
+            if self._current_trial and self._current_trial.trial_id == trial_id:
+                self._current_trial = None
+            del self._trials[trial_id]
+
+    # ── Persistence hooks ────────────────────────────────────────────────
+    # run() stores ``export_trial()`` in the Optuna trial's user attributes
+    # (key ``STORAGE_ATTR``) when a trial completes, and calls
+    # ``sync_with_study()`` before each new trial. Pruner state is therefore
+    # rebuilt from the study storage: it survives a restarted study and is
+    # shared by several worker processes using the same storage.
+    STORAGE_ATTR = "pruner_seed_curves"
+
+    def export_trial(self, trial_id: int) -> Optional[Dict[str, List[float]]]:
+        """Return the per-seed curves of a trial in a JSON-friendly form."""
+        trial = self._trials.get(trial_id)
+        if trial is None:
+            return None
+        return {str(seed): list(values) for seed, values in trial.seed_values.items()}
+
+    def sync_with_study(self, study) -> None:
+        """Rebuild pruner statistics from a study's completed trials.
+
+        Default: no-op (stateless pruners). Subclasses with cross-trial
+        state override this.
+        """
+
     def report(self, trial_id: int, seed: int, epoch: int, value: float) -> None:
         """Report an intermediate value for a given trial.
 
@@ -93,19 +127,59 @@ class PFLPruner(BasePruner):
         n_startup_trials: int = 10,
         n_warmup_epochs: int = 10,
         top_k: int = 10,
-        target_epoch: int = 50,
+        target_epoch: Optional[int] = None,
     ):
+        """
+        Args:
+            target_epoch: Epoch count the final loss is predicted at. ``None``
+                (recommended) uses the run config's ``epochs``, set by
+                ``run()`` through :meth:`set_max_epochs`.
+        """
         super().__init__()
         self.n_startup_trials = n_startup_trials
         self.n_warmup_epochs = n_warmup_epochs
         self.top_k = top_k
         self.target_epoch = target_epoch
+        self._auto_target_epoch: Optional[int] = None
 
         self.top_pairs: List[Tuple[float, float]] = []  # List of (loss, pfl) pairs
         self.completed_trials = 0
 
+    def set_max_epochs(self, epochs: int) -> None:
+        """Called by ``run()`` with ``run_config.epochs``. Used as the target
+        epoch unless ``target_epoch`` was given explicitly."""
+        self._auto_target_epoch = epochs
+
+    @property
+    def effective_target_epoch(self) -> int:
+        if self.target_epoch is not None:
+            return self.target_epoch
+        if self._auto_target_epoch is not None:
+            return self._auto_target_epoch
+        return 50  # legacy default when used outside run()
+
+    def sync_with_study(self, study) -> None:
+        """Rebuild ``top_pairs`` / ``completed_trials`` from COMPLETE trials
+        stored in ``study`` (see ``BasePruner.STORAGE_ATTR``)."""
+        import optuna
+        self.top_pairs = []
+        self.completed_trials = 0
+        completed = study.get_trials(
+            deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)
+        )
+        for frozen in sorted(completed, key=lambda t: t.number):
+            curves = frozen.user_attrs.get(self.STORAGE_ATTR)
+            if not curves:
+                continue
+            restored = Trial(trial_id=frozen.number)
+            for seed, values in curves.items():
+                restored.seed_values[int(seed)] = [float(v) for v in values]
+            self.completed_trials += 1
+            self._check_and_insert(restored)
+
     def complete_trial(self, trial_id: int) -> None:
-        """Mark a trial as finished and check for inclusion in top-k."""
+        """Mark a trial as finished (all seeds ran to the end) and check for
+        inclusion in top-k. Pruned/failed trials must use ``discard_trial``."""
         if trial_id in self._trials:
             self.completed_trials += 1
             self._check_and_insert(self._trials[trial_id])
@@ -114,6 +188,9 @@ class PFLPruner(BasePruner):
     def _check_and_insert(self, trial: Trial) -> None:
         """Check if a trial should be inserted into top k and insert if needed."""
         train_loss, pfl = self._compute_trial_metrics(trial)
+        # A non-finite pair would make worst_pred = inf and disable pruning.
+        if not (np.isfinite(train_loss) and np.isfinite(pfl)):
+            return
         if self._should_insert_pair(train_loss):
             self._insert_pair(train_loss, pfl)
 
@@ -125,13 +202,16 @@ class PFLPruner(BasePruner):
         # Average the last train_loss and PFL across seeds
         avg_train_loss = 0.0
         avg_pfl = 0.0
-        n_seeds = len(trial.seed_values)
+        n_seeds = 0  # only seeds that have reported at least one value
 
         for loss_vec in trial.seed_values.values():
-            if loss_vec:  # Check if there are any losses for this seed
+            if loss_vec:
                 avg_train_loss += loss_vec[-1]  # Last validation loss
                 avg_pfl += self._predict_final_loss(loss_vec)
+                n_seeds += 1
 
+        if n_seeds == 0:
+            return float("inf"), -float("inf")
         avg_train_loss /= n_seeds
         avg_pfl /= n_seeds
         return avg_train_loss, avg_pfl
@@ -145,7 +225,7 @@ class PFLPruner(BasePruner):
             return float("inf")
 
         try:
-            return predict_final_loss(losses, self.target_epoch)
+            return predict_final_loss(losses, self.effective_target_epoch)
         except Exception:
             return float("inf")
 

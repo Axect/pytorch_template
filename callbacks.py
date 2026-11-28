@@ -70,10 +70,14 @@ class EarlyStoppingCallback(TrainingCallback):
             self.best_value = value
             return
 
+        # Relative threshold scaled by |best| so it is correct for negative
+        # losses/metrics too (e.g. NLL). Strict comparison: an exact tie is
+        # not an improvement, so a flat plateau still exhausts patience.
+        margin = self.min_delta * abs(self.best_value)
         if self.mode == "min":
-            improved = value <= self.best_value * (1 - self.min_delta)
+            improved = value < self.best_value - margin
         else:
-            improved = value >= self.best_value * (1 + self.min_delta)
+            improved = value > self.best_value + margin
 
         if improved:
             self.best_value = value
@@ -123,25 +127,47 @@ class WandbLoggingCallback(TrainingCallback):
 
 
 class PrunerCallback(TrainingCallback):
-    """Reports metrics to Optuna pruner and raises TrialPruned if needed."""
+    """Reports validation loss to Optuna and raises TrialPruned if needed.
+
+    Every epoch the value is recorded with ``trial.report`` at a global step
+    ``step_offset + epoch`` (``step_offset = seed_index * epochs``), so the
+    intermediate values of all seeds are visible in Optuna's storage and
+    the same step means the same seed/epoch across trials.
+
+    Pruning decision:
+      * template pruners (``pruner.PFLPruner`` or any ``BasePruner``
+        subclass) — ``pruner.report(...)`` + ``pruner.should_prune()``;
+      * native Optuna pruners (``optuna.pruners.*``, passed to the study) —
+        ``trial.should_prune()``.
+    """
     priority = 85
 
-    def __init__(self, pruner, trial, seed):
+    def __init__(self, pruner, trial, seed, step_offset: int = 0):
         self.pruner = pruner
         self.trial = trial
         self.seed = seed
+        self.step_offset = step_offset
 
     def on_val_end(self, trainer, epoch, val_loss, metrics, **kwargs):
         import optuna
-        if self.pruner is not None and self.trial is not None:
-            self.pruner.report(
-                trial_id=self.trial.number,
-                seed=self.seed,
-                epoch=epoch,
-                value=val_loss,
-            )
-            if self.pruner.should_prune():
+        if self.trial is None:
+            return
+        self.trial.report(float(val_loss), step=self.step_offset + epoch)
+
+        if self.pruner is None:
+            return
+        if isinstance(self.pruner, optuna.pruners.BasePruner):
+            if self.trial.should_prune():
                 raise optuna.TrialPruned()
+            return
+        self.pruner.report(
+            trial_id=self.trial.number,
+            seed=self.seed,
+            epoch=epoch,
+            value=val_loss,
+        )
+        if self.pruner.should_prune():
+            raise optuna.TrialPruned()
 
 
 class LossPredictionCallback(TrainingCallback):
@@ -161,54 +187,81 @@ class LossPredictionCallback(TrainingCallback):
             trainer._loss_prediction = None
 
 
+def _trainer_scaler(trainer):
+    """The trainer's fp16 GradScaler, or None (any other object is ignored)."""
+    import torch
+    scaler = getattr(trainer, "scaler", None)
+    return scaler if isinstance(scaler, torch.amp.GradScaler) else None
+
+
+def _losses_finite(train_loss: float, val_loss: float) -> bool:
+    return math.isfinite(train_loss) and math.isfinite(val_loss)
+
+
 class NaNDetectionCallback(TrainingCallback):
-    """Detects NaN losses and signals training to stop."""
+    """Detects non-finite (NaN or Inf) losses and signals training to stop."""
     priority = 5  # Run very early
 
     def __init__(self):
         self.nan_detected = False
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
-        if math.isnan(train_loss) or math.isnan(val_loss):
+        if not _losses_finite(train_loss, val_loss):
             from tqdm import tqdm
-            tqdm.write("Early stopping due to NaN loss")
+            tqdm.write(
+                f"Early stopping due to non-finite loss "
+                f"(train={train_loss}, val={val_loss})"
+            )
             self.nan_detected = True
 
 
 class GradientMonitorCallback(TrainingCallback):
-    """Monitors gradient norms to detect exploding gradients."""
+    """Monitors total gradient norms to detect exploding gradients.
+
+    Uses the per-optimizer-step norms the ``Trainer`` keeps on device
+    (``trainer.step_grad_norms``) and syncs **once per epoch**. Trainers
+    without that attribute fall back to computing the norm here, still on
+    device (no per-parameter ``.item()``).
+    """
     priority = 12  # After OptimizerModeCallback (10)
 
     def __init__(self, warn_threshold: float = 1e4):
         self.warn_threshold = warn_threshold
-        self._step_grad_norms: list[float] = []
+        self._fallback_norms: list = []
         self.epoch_max_grad_norms: list[float] = []
-        self._current_epoch_max = 0.0
 
     def on_train_epoch_begin(self, trainer, epoch, **kwargs):
-        self._step_grad_norms = []
-        self._current_epoch_max = 0.0
+        self._fallback_norms = []
 
     def on_train_step_end(self, trainer, batch_idx, loss, **kwargs):
-        total_norm = 0.0
-        for param in trainer.model.parameters():
-            if param.grad is not None:
-                total_norm += param.grad.norm().item() ** 2
-        total_norm = total_norm ** 0.5
-
-        self._step_grad_norms.append(total_norm)
-        self._current_epoch_max = max(self._current_epoch_max, total_norm)
-
-        if total_norm > self.warn_threshold:
-            from tqdm import tqdm
-            tqdm.write(
-                f"[GradientMonitor] grad norm {total_norm:.2e} "
-                f"exceeds threshold {self.warn_threshold:.2e} at batch {batch_idx}"
-            )
+        if hasattr(trainer, "step_grad_norms"):
+            return  # Trainer already records the norm of every optimizer step
+        import torch
+        grads = [p.grad for p in trainer.model.parameters() if p.grad is not None]
+        if grads:
+            self._fallback_norms.append(torch.nn.utils.get_total_norm(grads).detach())
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
-        self.epoch_max_grad_norms.append(self._current_epoch_max)
-        trainer._max_grad_norm = self._current_epoch_max
+        import torch
+        norms = getattr(trainer, "step_grad_norms", None)
+        if norms is None:
+            norms = self._fallback_norms
+        if norms:
+            stacked = torch.stack([n.float() for n in norms])
+            max_norm, n_over = torch.stack(
+                [stacked.max(), (stacked > self.warn_threshold).sum().float()]
+            ).tolist()  # single host sync
+        else:
+            max_norm, n_over = 0.0, 0
+        if n_over:
+            from tqdm import tqdm
+            tqdm.write(
+                f"[GradientMonitor] epoch {epoch}: max grad norm {max_norm:.2e} "
+                f"exceeds threshold {self.warn_threshold:.2e} "
+                f"in {int(n_over)}/{len(norms)} steps"
+            )
+        self.epoch_max_grad_norms.append(max_norm)
+        trainer._max_grad_norm = max_norm
 
 
 class OverfitDetectionCallback(TrainingCallback):
@@ -266,6 +319,8 @@ class CheckpointCallback(TrainingCallback):
         self.config_hash = config_hash
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
+        if not _losses_finite(train_loss, val_loss):
+            return  # never checkpoint a diverged state
         early_stopping_state = None
         for cb in trainer.callbacks.callbacks:
             if isinstance(cb, EarlyStoppingCallback):
@@ -274,6 +329,7 @@ class CheckpointCallback(TrainingCallback):
         self.checkpoint_manager.maybe_save(
             epoch, trainer.model, trainer.optimizer, trainer.scheduler,
             val_loss, metrics, early_stopping_state, self.config_hash,
+            scaler=_trainer_scaler(trainer),
         )
 
 
@@ -285,10 +341,38 @@ class CSVLoggingCallback(TrainingCallback):
     """
     priority = 81
 
-    def __init__(self, csv_path: str):
+    def __init__(self, csv_path: str, resume_from_epoch: int | None = None):
+        """
+        Args:
+            csv_path: Destination CSV file.
+            resume_from_epoch: When resuming, the first epoch that will be
+                (re)trained. Existing rows with ``epoch < resume_from_epoch``
+                are kept; rows at or after it are dropped because those
+                epochs will be re-run. ``None`` (fresh run) overwrites any
+                existing file on the first write.
+        """
         self.csv_path = csv_path
         self._fieldnames: list[str] = []
         self._rows: list[dict] = []
+        if resume_from_epoch is not None:
+            self._load_existing(resume_from_epoch)
+
+    def _load_existing(self, resume_from_epoch: int) -> None:
+        import os
+        if not os.path.exists(self.csv_path):
+            return
+        with open(self.csv_path, "r", newline="") as f:
+            reader = csv.DictReader(f)
+            self._fieldnames = list(reader.fieldnames or [])
+            for row in reader:
+                try:
+                    if int(row["epoch"]) < resume_from_epoch:
+                        self._rows.append(row)
+                except (KeyError, TypeError, ValueError):
+                    continue
+        # Rewrite immediately so the file never holds rows for epochs that
+        # are about to be re-trained (even if the next epoch crashes).
+        self._flush_all()
 
     def _collect_metrics(self, trainer, epoch, train_loss, val_loss, metrics):
         row = {
@@ -374,7 +458,8 @@ class LatestModelCallback(TrainingCallback):
 
     Captures model + optimizer + scheduler + RNG + early-stopping state so
     training can be resumed from this file. Always active regardless of
-    ``checkpoint_config``.
+    ``checkpoint_config``. Epochs with a non-finite loss are skipped, so the
+    file always holds the last finite state.
     """
     priority = 96
 
@@ -386,6 +471,11 @@ class LatestModelCallback(TrainingCallback):
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
         from checkpoint import save_checkpoint
+
+        if not _losses_finite(train_loss, val_loss):
+            # Keep the last finite state on disk so --resume and model.pt
+            # never pick up NaN/Inf weights.
+            return
 
         early_stopping_state = None
         for cb in trainer.callbacks.callbacks:
@@ -404,4 +494,5 @@ class LatestModelCallback(TrainingCallback):
             early_stopping_state=early_stopping_state,
             best_value=best_value,
             config_hash=self.config_hash,
+            scaler=_trainer_scaler(trainer),
         )

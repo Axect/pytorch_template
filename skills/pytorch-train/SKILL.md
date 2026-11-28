@@ -110,7 +110,7 @@ Key rules for SPlus + ExpHyperbolicLR combo:
 - **SPlus lr range: `[1.e-3, 1.e+0]` (log scale)** — SPlus has internal eigenvalue-based scaling. The effective lr is much smaller than the nominal value. NEVER use standard ranges like `[1e-5, 1e-2]`.
 - **HPO targets**: Only tune `layers`, `lr`, `min_lr`. Fix `nodes` (width) and `upper_bound`.
 - `trials: 50` default (adjust 30-100 based on search space size).
-- Pruner: `pruner.PFLPruner` with `target_epoch` matching run.yaml `epochs`.
+- Pruner: `pruner.PFLPruner` (`target_epoch` defaults to run.yaml `epochs`; leave it unset). Use `objective: best` in the optimize config when early stopping is enabled.
 
 ### 2c: best.yaml (After HPO)
 

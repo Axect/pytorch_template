@@ -73,11 +73,31 @@ def capture_environment() -> dict[str, Any]:
     return env
 
 
+def _normalize_training_config(config_dict: dict) -> None:
+    """Keep the hash stable for configs written before ``training_config``.
+
+    Speed-only fields (``TrainingConfig.HASH_EXEMPT``) never enter the hash,
+    and the whole section is dropped when the remaining fields are at their
+    defaults, so pre-existing runs keep their hash and stay resumable.
+    """
+    tc = config_dict.get("training_config")
+    if not isinstance(tc, dict):
+        return
+    from config import TrainingConfig
+    defaults = asdict(TrainingConfig())
+    relevant = {k: v for k, v in tc.items() if k not in TrainingConfig.HASH_EXEMPT}
+    if all(defaults.get(k) == v for k, v in relevant.items()):
+        config_dict.pop("training_config")
+    else:
+        config_dict["training_config"] = relevant
+
+
 def compute_config_hash(config) -> str:
     """Compute SHA-256 hash of canonicalized config for deduplication."""
     config_dict = asdict(config) if hasattr(config, '__dataclass_fields__') else dict(config)
     # Remove non-deterministic fields
     config_dict.pop('_frozen', None)
+    _normalize_training_config(config_dict)
     canonical = json.dumps(config_dict, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
 

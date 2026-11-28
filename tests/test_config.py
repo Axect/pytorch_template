@@ -176,3 +176,111 @@ def test_default_run_config():
     assert config.epochs > 0
     assert config.batch_size > 0
     assert len(config.seeds) > 0
+
+
+# ---------------------------------------------------------------------------
+# Previously-ignored fields: monitor / metric / seed
+# ---------------------------------------------------------------------------
+
+from config import OptimizeConfig
+
+
+def _opt_config(**kw):
+    base = dict(study_name="s", trials=1, seed=123, metric="val_loss",
+                direction="minimize",
+                sampler={"name": "optuna.samplers.TPESampler"})
+    base.update(kw)
+    return OptimizeConfig(**base)
+
+
+@pytest.mark.parametrize("override", [
+    {"monitor": "val_acc"},
+    {"checkpoint_config": {"monitor": "val_acc"}},
+    {"checkpoint_config": {"mode": "minimum"}},
+])
+def test_unsupported_monitor_rejected(sample_config, override):
+    with pytest.raises(ValueError):
+        sample_config.with_overrides(**override)
+
+
+def test_unsupported_metric_rejected():
+    with pytest.raises(ValueError):
+        _opt_config(metric="val_acc")
+    with pytest.raises(ValueError):
+        _opt_config(direction="min")
+
+
+def test_optimize_seed_forwarded_to_sampler():
+    """Same OptimizeConfig.seed -> identical sampled sequence."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def sample(cfg):
+        study = optuna.create_study(sampler=cfg._create_sampler())
+        return [study.ask().suggest_float("x", 0, 1) for _ in range(5)]
+
+    assert sample(_opt_config()) == sample(_opt_config())
+    assert sample(_opt_config()) != sample(_opt_config(seed=7))
+
+
+def test_explicit_sampler_seed_wins_and_config_not_mutated():
+    cfg = _opt_config(sampler={"name": "optuna.samplers.TPESampler",
+                               "kwargs": {"seed": 5}})
+    import optuna
+
+    def sample(c):
+        study = optuna.create_study(sampler=c._create_sampler())
+        return [study.ask().suggest_float("x", 0, 1) for _ in range(5)]
+
+    # sampler.kwargs.seed=5 overrides top-level seed=123
+    assert sample(cfg) == sample(_opt_config(seed=5))
+    assert cfg.sampler["kwargs"] == {"seed": 5}
+    grid = _opt_config(
+        sampler={"name": "optuna.samplers.GridSampler", "kwargs": {}},
+        search_space={"net_config": {"nodes": {"type": "categorical",
+                                               "choices": [1, 2]}}},
+    )
+    grid._create_sampler()
+    assert grid.sampler["kwargs"] == {}  # search_space/seed not written back
+
+
+def test_scheduler_total_steps_vs_epochs_warning(sample_config):
+    cfg = sample_config.with_overrides(
+        scheduler="pytorch_scheduler.ExpHyperbolicLRScheduler",
+        scheduler_config={"total_steps": 100, "upper_bound": 250, "min_lr": 1e-5},
+    )
+    assert any("total_steps" in i for i in cfg.validate_semantics())
+    ok = cfg.with_overrides(scheduler_config={"total_steps": cfg.epochs})
+    assert not any("total_steps" in i for i in ok.validate_semantics())
+
+
+def test_optimize_objective_validated():
+    with pytest.raises(ValueError):
+        _opt_config(objective="median")
+    assert _opt_config(objective="best").objective == "best"
+
+
+def test_resumed_study_does_not_replay_proposals(tmp_path, monkeypatch):
+    """Restarting a seeded study must not re-propose the same parameters,
+    while a fresh study with the same seed stays reproducible."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    monkeypatch.chdir(tmp_path)
+
+    def cfg(name):
+        return _opt_config(study_name=name, sampler={"name": "optuna.samplers.TPESampler"})
+
+    def ask_n(study, n):
+        out = []
+        for _ in range(n):
+            t = study.ask()
+            x = t.suggest_float("x", 0, 1)
+            study.tell(t, x)
+            out.append(x)
+        return out
+
+    first = ask_n(cfg("a").create_study("p"), 3)
+    again = ask_n(cfg("a").create_study("p"), 3)   # restart same study
+    assert set(first).isdisjoint(again)
+    fresh = ask_n(cfg("b").create_study("p"), 3)   # new study, same seed
+    assert fresh == first
