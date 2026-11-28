@@ -242,3 +242,45 @@ def test_explicit_sampler_seed_wins_and_config_not_mutated():
     )
     grid._create_sampler()
     assert grid.sampler["kwargs"] == {}  # search_space/seed not written back
+
+
+def test_scheduler_total_steps_vs_epochs_warning(sample_config):
+    cfg = sample_config.with_overrides(
+        scheduler="pytorch_scheduler.ExpHyperbolicLRScheduler",
+        scheduler_config={"total_steps": 100, "upper_bound": 250, "min_lr": 1e-5},
+    )
+    assert any("total_steps" in i for i in cfg.validate_semantics())
+    ok = cfg.with_overrides(scheduler_config={"total_steps": cfg.epochs})
+    assert not any("total_steps" in i for i in ok.validate_semantics())
+
+
+def test_optimize_objective_validated():
+    with pytest.raises(ValueError):
+        _opt_config(objective="median")
+    assert _opt_config(objective="best").objective == "best"
+
+
+def test_resumed_study_does_not_replay_proposals(tmp_path, monkeypatch):
+    """Restarting a seeded study must not re-propose the same parameters,
+    while a fresh study with the same seed stays reproducible."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    monkeypatch.chdir(tmp_path)
+
+    def cfg(name):
+        return _opt_config(study_name=name, sampler={"name": "optuna.samplers.TPESampler"})
+
+    def ask_n(study, n):
+        out = []
+        for _ in range(n):
+            t = study.ask()
+            x = t.suggest_float("x", 0, 1)
+            study.tell(t, x)
+            out.append(x)
+        return out
+
+    first = ask_n(cfg("a").create_study("p"), 3)
+    again = ask_n(cfg("a").create_study("p"), 3)   # restart same study
+    assert set(first).isdisjoint(again)
+    fresh = ask_n(cfg("b").create_study("p"), 3)   # new study, same seed
+    assert fresh == first

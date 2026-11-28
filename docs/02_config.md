@@ -132,6 +132,7 @@ trials: 20
 seed: 42
 metric: val_loss
 direction: minimize
+objective: final        # 'final' (last epoch) or 'best' (lowest val_loss per seed)
 
 sampler:
   name: optuna.samplers.TPESampler
@@ -144,7 +145,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 10
     top_k: 10
-    target_epoch: 50
+    # target_epoch: 50   # default: run config epochs
 
 search_space:
   net_config:
@@ -176,7 +177,7 @@ search_space:
 
 **`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients.
 
-**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so re-running a study with the same seed reproduces the sampled sequence. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
+**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
 
 **Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish feed the pruner's top-k statistics (`complete_trial`); pruned or failed trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
 

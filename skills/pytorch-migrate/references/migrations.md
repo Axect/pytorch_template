@@ -517,7 +517,7 @@ After migration:
 
 ---
 
-## M11: Training Correctness Fixes (v11 → current)
+## M11: Training Correctness Fixes (v11 → v12)
 
 **Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
 - `grep -c "def discard_trial" pruner.py`
@@ -598,6 +598,85 @@ Copy from `$TEMPLATE_DIR/tests/`: the new `tests/test_pruner.py`, plus the new t
 - Inf losses stop training like NaN; a diverging batch no longer updates the weights; `latest_model.pt`, `best.pt` and `model.pt` never contain non-finite-epoch weights.
 - HPO with the same `seed` is reproducible. Configs with `metric`/`monitor` other than `val_loss` now fail at load time instead of being silently ignored.
 - Checkpoint / `model.pt` / `seed_manifest.json` writes are atomic.
+
+---
+
+## M12: HPO Pruner Persistence + Optuna Reporting + Objective (v12 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "def sync_with_study" pruner.py`
+- `grep -c "step_offset" callbacks.py`
+- `grep -c "OBJECTIVES" util.py`
+
+### pruner.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/pruner.py`:
+- `BasePruner`: class attribute `STORAGE_ATTR = "pruner_seed_curves"`, methods `export_trial(trial_id)` and `sync_with_study(study)` (no-op in the base class).
+- `PFLPruner.__init__`: `target_epoch: Optional[int] = None`, plus a `_auto_target_epoch` attribute; new `set_max_epochs(epochs)` method and `effective_target_epoch` property. `_predict_final_loss` uses `effective_target_epoch`.
+- `PFLPruner.sync_with_study(study)`: rebuilds `top_pairs` / `completed_trials` from COMPLETE trials' `STORAGE_ATTR` user attribute.
+- `PFLPruner._compute_trial_metrics`: averages only over seeds that have reported values.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+Replace `PrunerCallback` with the template version: `__init__(pruner, trial, seed, step_offset=0)`. `on_val_end` always calls `trial.report(val_loss, step=step_offset + epoch)`, then uses `trial.should_prune()` for `optuna.pruners.BasePruner` instances and `pruner.report/should_prune` otherwise.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+- `predict_final_loss`: evaluate the fitted curve at `t = max_epochs - 1` (0-based final epoch).
+- New module-level `OBJECTIVES` and `best_val_loss_from_csv(csv_path)`.
+- `run(..., objective="final")`:
+  - validates `objective`;
+  - at registration, calls `pruner.set_max_epochs(run_config.epochs)` **before** `pruner.sync_with_study(trial.study)`, then `register_trial`;
+  - iterates `for seed_idx, seed in enumerate(seeds)` and adds `PrunerCallback(pruner, trial, seed, step_offset=seed_idx * run_config.epochs)` whenever `trial is not None` (even without a pruner);
+  - `manifest.mark_complete(seed, val_loss, metrics={"best_val_loss": ...})`;
+  - in `finally`, when the trial finished, stores `pruner.export_trial(...)` with `trial.set_user_attr(pruner.STORAGE_ATTR, ...)` before `complete_trial`;
+  - returns `manifest.get_mean("best_val_loss" if objective == "best" else "val_loss")`.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+- Add `SeedManifest.get_mean(key="val_loss")`. It falls back to `val_loss` for seeds recorded without that metric.
+
+### config.py
+
+**Action:** Modify existing file
+
+- `OptimizeConfig`: new field `objective: str = "final"`. `__post_init__` validates `objective` and rejects `PFLPruner` with `direction != "minimize"`.
+- `OptimizeConfig.create_study(project, pruner=None)`: attaches native `optuna.pruners.BasePruner` instances, otherwise `optuna.pruners.NopPruner()`. The sampler is created with `_create_sampler(seed_offset=self._existing_trial_count(storage))`, so a resumed study does not replay the proposals of its first run. (Without this, M11's seed forwarding makes a restarted TPE study re-propose identical parameters.)
+- `RunConfig.validate_semantics`: warns when `scheduler_config.total_steps != epochs` for `ExpHyperbolicLRScheduler` / `HyperbolicLRScheduler`.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- `create_study(project=..., pruner=pruner)`
+- `run(..., objective=<optimize config>.objective)` in the HPO objective.
+
+### configs
+
+- `configs/optimize_template.yaml`: add `objective: final` and comment out `target_epoch`.
+- **User optimize configs:** an explicit `target_epoch` is still honored. Recommend removing it so it follows `epochs`.
+
+### Tests
+
+Copy the new test functions from `$TEMPLATE_DIR/tests/test_pruner.py` (sync/persistence, intermediate values, native pruner, target epoch, averaging, objective) and `tests/test_config.py` (`total_steps` warning, objective validation).
+
+### Behavior summary
+
+- A restarted study, or a second worker on the same storage, keeps PFL pruning state instead of re-running the startup phase.
+- Optuna storage now contains intermediate values for every seed and epoch, at step `seed_idx * epochs + epoch`.
+- `optuna.pruners.*` can be used as the pruner. Previously this crashed with `AttributeError`.
+- With `target_epoch` unset, PFL predicts at the run's actual final epoch (previously a fixed 50).
+- `objective: best` is available. The default `final` keeps the old objective value.
+- `preflight` warns when `total_steps` != `epochs`.
+- A restarted seeded study proposes new parameters instead of repeating its first trials.
 
 ---
 

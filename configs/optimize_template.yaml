@@ -3,6 +3,7 @@ trials: 20
 seed: 42
 metric: val_loss
 direction: minimize
+objective: final  # 'final' (last-epoch val_loss) or 'best' (lowest val_loss per seed)
 
 sampler:
   name: optuna.samplers.TPESampler
@@ -15,7 +16,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 10
     top_k: 10
-    target_epoch: 50
+    # target_epoch: 50  # default: run config `epochs` (set automatically)
 
 search_space:
   net_config:

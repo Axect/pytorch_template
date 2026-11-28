@@ -75,8 +75,9 @@ def set_seed(seed: int):
 def predict_final_loss(losses, max_epochs):
     """Predict the final validation loss using shifted exponential decay.
 
-    Fits L(t) = a * exp(-b * t) + c to EMA-smoothed losses.
-    Returns the predicted raw loss value at max_epochs.
+    Fits L(t) = a * exp(-b * t) + c to EMA-smoothed losses, where t is the
+    0-based epoch index of ``losses``. Returns the predicted raw loss value
+    at the last epoch of a ``max_epochs``-long run (t = max_epochs - 1).
     Works with positive and negative losses.
     """
     n = len(losses)
@@ -128,7 +129,8 @@ def predict_final_loss(losses, max_epochs):
     a = d12 / denom
     c = y1 - a * np.exp(-b * t1)
 
-    predicted = a * np.exp(-b * max_epochs) + c
+    t_final = float(max_epochs - 1)  # 0-based index of the final epoch
+    predicted = a * np.exp(-b * t_final) + c
 
     if np.isfinite(predicted):
         return float(predicted)
@@ -252,10 +254,43 @@ class Trainer:
         return val_loss
 
 
+OBJECTIVES = ("final", "best")
+
+
+def best_val_loss_from_csv(csv_path: str) -> float:
+    """Lowest finite ``val_loss`` recorded in a run's ``metrics.csv``.
+
+    Returns ``inf`` if the file is missing or holds no finite value.
+    """
+    import csv
+    best = math.inf
+    if not os.path.exists(csv_path):
+        return best
+    with open(csv_path, newline="") as f:
+        for row in csv.DictReader(f):
+            try:
+                value = float(row["val_loss"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                best = min(best, value)
+    return best
+
+
 def run(
     run_config: RunConfig, dl_train, dl_val, group_name=None, trial=None, pruner=None,
-    resume: bool = False,
+    resume: bool = False, objective: str = "final",
 ):
+    """Train every seed of ``run_config`` and return the seed-averaged objective.
+
+    Args:
+        objective: ``"final"`` — val_loss of the last trained epoch (default;
+            unbiased, matches what a re-run produces). ``"best"`` — lowest
+            val_loss over the epochs of each seed (pairs with early stopping;
+            a diverged seed still counts as ``inf``).
+    """
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective must be one of {OBJECTIVES}, got '{objective}'")
     project = run_config.project
     device = run_config.device
     seeds = run_config.seeds
@@ -268,9 +303,17 @@ def run(
         os.makedirs(group_path)
     run_config.to_yaml(f"{group_path}/config.yaml")
 
-    # Register trial at the beginning if pruner exists
-    if pruner is not None and trial is not None and hasattr(pruner, "register_trial"):
-        pruner.register_trial(trial.number)
+    # Register trial at the beginning if pruner exists. Pruner state is
+    # rebuilt from the study storage first, so it is consistent across a
+    # restarted study and across parallel workers sharing the storage.
+    if pruner is not None and trial is not None:
+        # set_max_epochs first: sync_with_study recomputes PFLs with it.
+        if hasattr(pruner, "set_max_epochs"):
+            pruner.set_max_epochs(run_config.epochs)
+        if hasattr(pruner, "sync_with_study") and getattr(trial, "study", None) is not None:
+            pruner.sync_with_study(trial.study)
+        if hasattr(pruner, "register_trial"):
+            pruner.register_trial(trial.number)
 
     # Create seed manifest for multi-seed resume support
     manifest = SeedManifest(group_path)
@@ -281,7 +324,7 @@ def run(
     trial_finished = False  # True only if every seed ran to completion
 
     try:
-        for seed in seeds:
+        for seed_idx, seed in enumerate(seeds):
             # Skip already-completed seeds
             if manifest.is_complete(seed):
                 tqdm.write(f"Seed {seed} already complete, skipping")
@@ -359,8 +402,12 @@ def run(
                         resumed_ckpt["early_stopping_state"]
                     )
                 callbacks_list.append(early_stopping_cb)
-            if pruner is not None and trial is not None:
-                callbacks_list.append(PrunerCallback(pruner, trial, seed))
+            if trial is not None:
+                # Reports to Optuna every epoch (global step = seed_idx * epochs
+                # + epoch) and applies the pruner, if any.
+                callbacks_list.append(PrunerCallback(
+                    pruner, trial, seed, step_offset=seed_idx * run_config.epochs,
+                ))
 
             # CheckpointManager controls best.pt + periodic snapshots (opt-in).
             ckpt_manager = None
@@ -434,8 +481,15 @@ def run(
             # Save provenance
             save_provenance(run_path, run_config, model, device, start_time, end_time)
 
-            # Mark seed as complete
-            manifest.mark_complete(seed, val_loss)
+            # Mark seed as complete. best_val_loss comes from the full CSV
+            # history (kept across --resume); a diverged seed stays inf.
+            best_val_loss = (
+                best_val_loss_from_csv(f"{run_path}/metrics.csv")
+                if math.isfinite(val_loss) else math.inf
+            )
+            manifest.mark_complete(
+                seed, val_loss, metrics={"best_val_loss": best_val_loss},
+            )
 
             if use_wandb:
                 wandb.finish()
@@ -464,13 +518,18 @@ def run(
         # to the end feed the pruner's statistics; pruned/failed trials are
         # discarded so their truncated loss curves don't skew the threshold.
         if pruner is not None and trial is not None:
+            if trial_finished and hasattr(pruner, "export_trial"):
+                curves = pruner.export_trial(trial.number)
+                if curves:
+                    trial.set_user_attr(pruner.STORAGE_ATTR, curves)
             if trial_finished and hasattr(pruner, "complete_trial"):
                 pruner.complete_trial(trial.number)
             elif not trial_finished and hasattr(pruner, "discard_trial"):
                 pruner.discard_trial(trial.number)
 
-    complete_count = manifest.get_complete_count()
-    return manifest.get_total_loss() / (complete_count if complete_count > 0 else 1)
+    if objective == "best":
+        return manifest.get_mean("best_val_loss")
+    return manifest.get_mean("val_loss")
 
 
 # ┌──────────────────────────────────────────────────────────┐

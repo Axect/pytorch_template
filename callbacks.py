@@ -127,25 +127,47 @@ class WandbLoggingCallback(TrainingCallback):
 
 
 class PrunerCallback(TrainingCallback):
-    """Reports metrics to Optuna pruner and raises TrialPruned if needed."""
+    """Reports validation loss to Optuna and raises TrialPruned if needed.
+
+    Every epoch the value is recorded with ``trial.report`` at a global step
+    ``step_offset + epoch`` (``step_offset = seed_index * epochs``), so the
+    intermediate values of all seeds are visible in Optuna's storage and
+    the same step means the same seed/epoch across trials.
+
+    Pruning decision:
+      * template pruners (``pruner.PFLPruner`` or any ``BasePruner``
+        subclass) — ``pruner.report(...)`` + ``pruner.should_prune()``;
+      * native Optuna pruners (``optuna.pruners.*``, passed to the study) —
+        ``trial.should_prune()``.
+    """
     priority = 85
 
-    def __init__(self, pruner, trial, seed):
+    def __init__(self, pruner, trial, seed, step_offset: int = 0):
         self.pruner = pruner
         self.trial = trial
         self.seed = seed
+        self.step_offset = step_offset
 
     def on_val_end(self, trainer, epoch, val_loss, metrics, **kwargs):
         import optuna
-        if self.pruner is not None and self.trial is not None:
-            self.pruner.report(
-                trial_id=self.trial.number,
-                seed=self.seed,
-                epoch=epoch,
-                value=val_loss,
-            )
-            if self.pruner.should_prune():
+        if self.trial is None:
+            return
+        self.trial.report(float(val_loss), step=self.step_offset + epoch)
+
+        if self.pruner is None:
+            return
+        if isinstance(self.pruner, optuna.pruners.BasePruner):
+            if self.trial.should_prune():
                 raise optuna.TrialPruned()
+            return
+        self.pruner.report(
+            trial_id=self.trial.number,
+            seed=self.seed,
+            epoch=epoch,
+            value=val_loss,
+        )
+        if self.pruner.should_prune():
+            raise optuna.TrialPruned()
 
 
 class LossPredictionCallback(TrainingCallback):

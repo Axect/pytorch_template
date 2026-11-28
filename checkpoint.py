@@ -266,3 +266,20 @@ class SeedManifest:
 
     def get_complete_count(self) -> int:
         return len(self.completed_seeds)
+
+    def get_mean(self, key: str = "val_loss") -> float:
+        """Mean of ``key`` over completed seeds (0.0 if none completed).
+
+        ``key`` is looked up at the top level (``val_loss``) and then in the
+        seed's ``metrics`` dict (e.g. ``best_val_loss``); seeds recorded by an
+        older template without that metric fall back to ``val_loss``.
+        """
+        if not self.completed_seeds:
+            return 0.0
+        values = []
+        for entry in self.completed_seeds.values():
+            if key in entry:
+                values.append(entry[key])
+            else:
+                values.append(entry.get("metrics", {}).get(key, entry["val_loss"]))
+        return sum(values) / len(values)

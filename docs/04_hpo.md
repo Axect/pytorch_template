@@ -54,7 +54,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 10
     top_k: 10
-    target_epoch: 10  # match HPO epochs
+    # target_epoch defaults to the run config's epochs
 
 search_space:
   net_config:
@@ -105,7 +105,7 @@ This happens because the scheduler's decay is hyperbolic — it drops quickly ea
 
 This means you can set `epochs: 10` in the HPO run config and get reliable results that transfer to the full 150-epoch run.
 
-**The critical detail:** set `total_steps: 10` (matching HPO epochs) in the HPO config, but `upper_bound` stays fixed. The `target_epoch` in PFLPruner should also match HPO epochs. Here is how the two configs relate:
+**The critical detail:** set `total_steps: 10` (matching HPO epochs) in the HPO config, but `upper_bound` stays fixed. PFLPruner's `target_epoch` follows the HPO `epochs` automatically (`preflight` warns if `total_steps` != `epochs`). Here is how the two configs relate:
 
 | Parameter | HPO run config | Best run config |
 |---|---|---|
@@ -126,10 +126,14 @@ Running every HPO trial to completion is wasteful. Most bad configurations revea
 
 1. **Startup phase**: the first `n_startup_trials` trials run to completion unconditionally. These populate the "top-K" reference set.
 2. **Warmup phase**: within each trial, the first `n_warmup_epochs` epochs are never pruned. This gives the loss enough data to fit.
-3. **Prediction**: after the warmup period, PFLPruner fits an exponential decay $L(t) = A e^{Kt}$ to the validation loss history using `numpy.polyfit` on the log-transformed losses. It then extrapolates to `target_epoch` to get a Predicted Final Loss (PFL).
-4. **Pruning decision**: if the current trial's PFL is worse than the worst PFL in the top-K set, the trial is pruned.
+3. **Prediction** (`util.predict_final_loss`): the validation-loss history is EMA-smoothed. A shifted exponential $L(t) = a e^{-bt} + c$ is then fitted through three anchor points (at 1/3, 2/3 and the end of the history) and evaluated at the final epoch $t = \text{target\_epoch} - 1$ to give the Predicted Final Loss (PFL). Non-convergent curves fall back to a damped linear extrapolation. With several seeds, the PFL is averaged over the seeds that have reported values.
+4. **Pruning decision**: if the current trial's PFL is higher (worse) than the worst PFL in the top-K set, the trial is pruned. A non-finite loss is always pruned.
 
-The PFL is computed as $-\log_{10}(L_{\text{predicted}})$, so higher PFL is better (lower predicted loss). A trial is pruned if its PFL falls below the minimum PFL of the top-K reference trials.
+Only trials that **completed** (all seeds ran to the end) enter the top-K set or count toward `n_startup_trials`. Pruned and failed trials are discarded.
+
+**Persistence.** When a trial completes, its per-seed validation curves are stored as the trial user attribute `pruner_seed_curves`. Before each trial, `run()` rebuilds the pruner's statistics from the study storage (`PFLPruner.sync_with_study`). So restarting a study (`load_if_exists`) keeps pruning active instead of starting a new startup phase, and several worker processes sharing the same storage use the same top-K set.
+
+**Intermediate values.** Every epoch of every seed is also recorded with `trial.report(val_loss, step)`, where `step = seed_index * epochs + epoch`. It is therefore visible in Optuna's storage/dashboard.
 
 The result: **approximately 40% GPU time savings** compared to running all trials to completion, with no loss in the quality of the best trial found.
 
@@ -142,10 +146,28 @@ pruner:
     n_startup_trials: 10   # Run these unconditionally to build a reference
     n_warmup_epochs: 10    # Within each trial, never prune before this epoch
     top_k: 10              # Size of the reference set
-    target_epoch: 10       # Predict loss at this epoch (match HPO epochs)
+    # target_epoch: 10    # Optional. Default: the run config's `epochs`
 ```
 
-Setting `target_epoch` to match `epochs` in the run config ensures the pruner predicts to the actual end of training, not beyond it.
+Leave `target_epoch` unset: `run()` sets it to the run config's `epochs`, so the pruner predicts the loss at the actual end of training. In simulated HPO studies with exponential-decay curves, using the true end epoch ranked trials better than a mismatched fixed value (Spearman 0.96–0.97 vs 0.60–0.86 when `epochs` was 20 or 100 instead of 50). Set it explicitly only if you deliberately want to rank by a longer horizon.
+
+### Native Optuna pruners
+
+Any `optuna.pruners.*` class also works, for example:
+
+```yaml
+pruner:
+  name: optuna.pruners.MedianPruner
+  kwargs:
+    n_startup_trials: 5
+    n_warmup_steps: 10
+```
+
+`OptimizeConfig.create_study(project, pruner=...)` attaches a native pruner to the study, and `PrunerCallback` calls `trial.should_prune()` on it. Because steps are `seed_index * epochs + epoch`, the same step means the same seed and epoch in every trial.
+
+### Objective
+
+`objective: final` (default) optimizes the seed-averaged validation loss of the **last** trained epoch. `objective: best` uses each seed's **lowest** validation loss (taken from `metrics.csv`). Use `best` when early stopping is enabled, since `final` would otherwise score the epoch at which patience ran out. A diverged seed counts as `inf` either way.
 
 ---
 

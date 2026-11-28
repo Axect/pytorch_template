@@ -150,11 +150,11 @@ Also prints a compact summary to the console every 10 epochs.
 
 ### 7. `PrunerCallback` — priority 85
 
-**What it does:** After each validation, reports the current `val_loss` to the Optuna pruner. If the pruner signals `should_prune()`, raises `optuna.TrialPruned`.
+**What it does:** After each validation, records `val_loss` with `trial.report(value, step=seed_index * epochs + epoch)`. With a template pruner (`PFLPruner`) it calls `pruner.report(...)` / `pruner.should_prune()`; with a native `optuna.pruners.*` pruner it calls `trial.should_prune()`. Raises `optuna.TrialPruned` when pruning is signalled.
 
 **When it fires:** `on_val_end`
 
-**Why it matters:** Optuna pruning cuts unpromising trials early during HPO, saving significant compute. This callback is only added to the callback list when a `pruner` and `trial` object are present (i.e., during HPO, not during final training runs).
+**Why it matters:** Optuna pruning cuts unpromising trials early during HPO, saving significant compute. This callback is added whenever a `trial` is present (i.e., during HPO, not during final training runs), even without a pruner, so intermediate values are always stored.
 
 ---
 

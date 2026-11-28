@@ -204,6 +204,13 @@ class RunConfig:
         if scheduler_class in ("ExpHyperbolicLRScheduler", "HyperbolicLRScheduler"):
             total_steps = self.scheduler_config.get("total_steps")
             upper_bound = self.scheduler_config.get("upper_bound")
+            if total_steps is not None and total_steps != self.epochs:
+                # The scheduler is stepped once per epoch, so total_steps is
+                # the number of epochs the LR curve is laid out over.
+                issues.append(
+                    f"scheduler total_steps ({total_steps}) != epochs ({self.epochs}) "
+                    f"for {scheduler_class} (scheduler steps once per epoch)"
+                )
             if total_steps is not None and upper_bound is not None:
                 if upper_bound < total_steps:
                     issues.append(
@@ -338,6 +345,9 @@ class OptimizeConfig:
     sampler: dict = field(default_factory=dict)
     pruner: dict = field(default_factory=dict)
     search_space: dict = field(default_factory=dict)
+    # Per-seed value the study optimizes: "final" (last epoch, default) or
+    # "best" (lowest val_loss over epochs; pairs with early stopping).
+    objective: str = "final"
 
     def __post_init__(self):
         if self.metric not in SUPPORTED_MONITORS:
@@ -348,6 +358,15 @@ class OptimizeConfig:
         if self.direction not in ("minimize", "maximize"):
             raise ValueError(
                 f"direction must be 'minimize' or 'maximize', got '{self.direction}'"
+            )
+        if self.objective not in ("final", "best"):
+            raise ValueError(
+                f"objective must be 'final' or 'best', got '{self.objective}'"
+            )
+        pruner_name = (self.pruner or {}).get("name", "")
+        if pruner_name.endswith("PFLPruner") and self.direction != "minimize":
+            raise ValueError(
+                "PFLPruner assumes a loss to minimize; use direction: minimize"
             )
 
     @classmethod
@@ -360,7 +379,7 @@ class OptimizeConfig:
         with open(path, "w") as file:
             yaml.dump(asdict(self), file, sort_keys=False)
 
-    def _create_sampler(self):
+    def _create_sampler(self, seed_offset: int = 0):
         module_name, class_name = self.sampler["name"].rsplit(".", 1)
         module = importlib.import_module(module_name)
         sampler_class = getattr(module, class_name)
@@ -369,13 +388,15 @@ class OptimizeConfig:
         if class_name == "GridSampler":
             sampler_kwargs["search_space"] = self.grid_search_space()
         # Forward the top-level `seed` for reproducible HPO unless the
-        # sampler kwargs set one explicitly.
+        # sampler kwargs set one explicitly. `seed_offset` (= number of trials
+        # already in a resumed study) keeps a restarted study from replaying
+        # the exact same proposals while staying deterministic.
         try:
             accepts_seed = "seed" in inspect.signature(sampler_class).parameters
         except (TypeError, ValueError):
             accepts_seed = False
         if accepts_seed:
-            sampler_kwargs.setdefault("seed", self.seed)
+            sampler_kwargs.setdefault("seed", self.seed + seed_offset)
         return sampler_class(**sampler_kwargs)
 
     def create_pruner(self):
@@ -387,15 +408,42 @@ class OptimizeConfig:
         pruner_kwargs = self.pruner.get("kwargs", {})
         return pruner_class(**pruner_kwargs)
 
-    def create_study(self, project):
-        sampler = self._create_sampler()
+    def _existing_trial_count(self, storage: str) -> int:
+        """Number of trials already stored for this study (0 if new)."""
+        try:
+            summaries = optuna.get_all_study_summaries(
+                storage, include_best_trial=False
+            )
+        except Exception:
+            return 0
+        for summary in summaries:
+            if summary.study_name == self.study_name:
+                return summary.n_trials
+        return 0
+
+    def create_study(self, project, pruner=None):
+        """Create (or load) the study.
+
+        A native Optuna pruner (``optuna.pruners.*``) is attached to the study
+        so ``trial.should_prune()`` works; template pruners (``PFLPruner``)
+        are driven by ``run()`` instead and are not passed to Optuna.
+        """
+        storage = f"sqlite:///{project}.db"
+        sampler = self._create_sampler(
+            seed_offset=self._existing_trial_count(storage)
+        )
         study = {
             "study_name": self.study_name,
-            "storage": f"sqlite:///{project}.db",
+            "storage": storage,
             "sampler": sampler,
             "direction": self.direction,
             "load_if_exists": True,
         }
+        if isinstance(pruner, optuna.pruners.BasePruner):
+            study["pruner"] = pruner
+        else:
+            # Template pruners decide themselves; keep Optuna from pruning.
+            study["pruner"] = optuna.pruners.NopPruner()
         return optuna.create_study(**study)
 
     def suggest_params(self, trial):

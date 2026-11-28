@@ -70,6 +70,8 @@ Run these checks **in order** — the first missing feature determines the start
 | `pruner.py` has `discard_trial` | `def discard_trial` exists | v11 (pre-correctness-fixes) |
 | `checkpoint.py` has `atomic_torch_save` | `def atomic_torch_save` exists | v11 (pre-correctness-fixes) |
 | `config.py` has `SUPPORTED_MONITORS` | `SUPPORTED_MONITORS` literal | v11 (pre-correctness-fixes) |
+| `pruner.py` has `sync_with_study` | `def sync_with_study` exists | v12 (pre-pruner-persistence) |
+| `callbacks.py` has `step_offset` | `step_offset` literal in `PrunerCallback` | v12 (pre-pruner-persistence) |
 | All checks pass | — | Current (up to date) |
 
 ```bash
@@ -94,6 +96,8 @@ grep -c "start_epoch" util.py 2>/dev/null || echo "0"
 grep -c "def discard_trial" pruner.py 2>/dev/null || echo "0"
 grep -c "def atomic_torch_save" checkpoint.py 2>/dev/null || echo "0"
 grep -c "SUPPORTED_MONITORS" config.py 2>/dev/null || echo "0"
+grep -c "def sync_with_study" pruner.py 2>/dev/null || echo "0"
+grep -c "step_offset" callbacks.py 2>/dev/null || echo "0"
 ```
 
 ---
@@ -118,7 +122,8 @@ Read `references/migrations.md` for the structural migration guide. Each migrati
 | M8: HPO TUI Monitor | v8→v9 | Add HPO mode to Rust monitor, `--hpo` CLI flag, `rusqlite` dependency |
 | M9: wandb Toggle + Dynamic CSV Columns | v9→v10 | Replace `logging: str` with `wandb: bool`, TUI always active, wandb on/off, CSV columns appear dynamically when data first becomes available |
 | M10: Resume from `latest_model.pt` | v10→v11 | `LatestModelCallback` now writes a full training-state checkpoint; `Trainer.train` accepts `start_epoch`; `run()` honors `resume=True`; `--resume` CLI flag |
-| M11: Training Correctness Fixes | v11→current | Numeric checkpoint cleanup, CSV history kept on resume, pruned trials excluded from PFL stats, sign-safe early stopping, real exceptions re-raised (`catch=(RuntimeError,)` in HPO), NaN/Inf guard before `backward`, non-finite epochs never checkpointed, sampler seed forwarded + `monitor`/`metric` validation, atomic checkpoint writes |
+| M11: Training Correctness Fixes | v11→v12 | Numeric checkpoint cleanup, CSV history kept on resume, pruned trials excluded from PFL stats, sign-safe early stopping, real exceptions re-raised (`catch=(RuntimeError,)` in HPO), NaN/Inf guard before `backward`, non-finite epochs never checkpointed, sampler seed forwarded + `monitor`/`metric` validation, atomic checkpoint writes |
+| M12: HPO Pruner Persistence + Optuna Reporting + Objective | v12→current | PFL state rebuilt from study storage (`sync_with_study`), `trial.report` every epoch (step = seed_idx·epochs + epoch), native `optuna.pruners.*` support, `target_epoch` defaults to `epochs`, `predict_final_loss` at t = epochs−1, `objective: final|best`, `total_steps` vs `epochs` warning |
 
 ---
 

@@ -59,10 +59,13 @@ def main():
             trial.set_user_attr("group_name", group_name)
 
             return run(
-                run_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner
+                run_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner,
+                objective=optimize_config.objective,
             )
 
-        study = optimize_config.create_study(project=f"{base_config.project}_Opt")
+        study = optimize_config.create_study(
+            project=f"{base_config.project}_Opt", pruner=pruner,
+        )
         study.optimize(
             lambda trial: objective(
                 trial, base_config, optimize_config, dl_train, dl_val

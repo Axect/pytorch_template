@@ -81,7 +81,7 @@ pruner:
     n_startup_trials: 10                  # Run first N trials without pruning
     n_warmup_epochs: 5                    # Train N epochs before pruning is enabled
     top_k: 10                             # Compare against top K trials
-    target_epoch: 10                      # Must match run.yaml epochs
+    # target_epoch: defaults to run.yaml epochs (set automatically)
 
 # ── Search Space ──
 # Only tune: layers, lr, min_lr
@@ -226,7 +226,7 @@ pruner:
     n_startup_trials: 10
     n_warmup_epochs: 5
     top_k: 10
-    target_epoch: 10
+    # target_epoch: defaults to run.yaml epochs
 
 search_space:
   net_config:
