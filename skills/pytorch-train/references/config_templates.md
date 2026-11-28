@@ -1,6 +1,6 @@
 # Config Templates Reference
 
-Full annotated YAML templates for each config type. Copy and modify as needed. The templates use the template default optimizer, AdamW + `CosineAnnealingLR`; an SPlus + ExpHyperbolicLR alternative is at the end. Do not switch an existing project's optimizer without the user's agreement.
+Full annotated YAML templates for each config type. Copy and modify as needed. The templates use the template default optimizer, SPlus + ExpHyperbolicLR; an AdamW + `CosineAnnealingLR` alternative is at the end. Do not switch an existing project's optimizer without the user's agreement.
 
 ---
 
@@ -17,20 +17,21 @@ net_config:
   nodes: 64                               # HPO may search {32, 64, 128}
   layers: 4                               # HPO tunes this
 
-# ── Optimizer: AdamW (template default) ──
-optimizer: torch.optim.AdamW
+# ── Optimizer: SPlus (template default) ──
+optimizer: pytorch_optimizer.SPlus
 optimizer_config:
-  lr: 1.e-2                               # HPO tunes this in [1e-4, 1e-1]
-  weight_decay: 1.e-2
+  lr: 3.e-1                               # HPO tunes this in [1e-2, 1e+0] (SPlus range [1e-3, 1e+0])
+  eps: 1.e-10
 
-# ── Scheduler: Cosine annealing ──
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+# ── Scheduler: ExpHyperbolicLR ──
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 scheduler_config:
-  T_max: 50                               # MUST equal epochs (never searched)
-  eta_min: 1.e-6                          # HPO tunes this
+  total_steps: 150                        # Full training scale, NOT synced to HPO epochs
+  upper_bound: 400                        # Must be >= total_steps; fixed, never searched
+  min_lr: 1.e-5                           # HPO tunes this
 
 # ── Training ──
-epochs: 50                                # Cosine compresses into epochs: prefer full-length HPO
+epochs: 10                                # Short for HPO (epoch-insensitive scheduler)
 batch_size: 256
 seeds: [42]                               # Single seed for HPO speed (2+ for seed_aggregate: mean_std)
 
@@ -77,7 +78,7 @@ seed_aggregate: mean                      # mean | mean_std | worst (per-seed ->
 sampler:
   name: optuna.samplers.TPESampler
   kwargs:
-    multivariate: true                    # joint model of interacting params (lr x eta_min)
+    multivariate: true                    # joint model of interacting params (lr x min_lr)
     group: true                           # needed with multivariate for conditional spaces
     constant_liar: true                   # parallel workers: avoid duplicate proposals
     # n_startup_trials: 10               # Uncomment to customize
@@ -94,8 +95,8 @@ pruner:
     # target_epoch: defaults to run.yaml epochs (set automatically)
 
 # ── Search Space ──
-# Tune: lr, eta_min, layers (and nodes)
-# Fix: T_max (= epochs)
+# Tune: lr, min_lr, layers (and nodes)
+# Fix: upper_bound, total_steps
 search_space:
   net_config:
     nodes:
@@ -108,11 +109,11 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-4                          # AdamW range; template best trials at ~1e-2
-      max: 1.e-1
+      min: 1.e-2                          # SPlus: [1e-3, 1e+0] in general, [1e-2, 1e+0] for MLPs like the template's
+      max: 1.e+0                          # NEVER use [1e-5, 1e-2] for SPlus
       log: true
   scheduler_config:
-    eta_min:
+    min_lr:
       type: float
       min: 1.e-7
       max: 1.e-4
@@ -134,20 +135,21 @@ net_config:
   nodes: <FROM_HPO or same as run.yaml>
   layers: <FROM_HPO>                      # Selected trial value
 
-# ── Optimizer: AdamW ──
-optimizer: torch.optim.AdamW
+# ── Optimizer: SPlus ──
+optimizer: pytorch_optimizer.SPlus
 optimizer_config:
-  lr: <FROM_HPO>                          # Selected trial value (e.g., 1.1e-2)
-  weight_decay: 1.e-2
+  lr: <FROM_HPO>                          # Selected trial value (e.g., 3.42e-1)
+  eps: 1.e-10
 
-# ── Scheduler: Cosine annealing ──
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+# ── Scheduler: ExpHyperbolicLR ──
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 scheduler_config:
-  T_max: 50                               # == epochs
-  eta_min: <FROM_HPO>                     # Selected trial value
+  total_steps: 150                        # Now total_steps == epochs
+  upper_bound: 400                        # Unchanged
+  min_lr: <FROM_HPO>                      # Selected trial value (e.g., 2.15e-5)
 
 # ── Training ──
-epochs: 50                                # Full training (task-dependent); keep T_max equal
+epochs: 150                               # Full training (task-dependent: 100-500)
 batch_size: 256
 seeds: [58, 89, 231, 928, 814]           # Multi-seed for statistical significance
 
@@ -193,15 +195,16 @@ net_config:
   channels: 32                            # FIXED during HPO
   num_classes: 10                         # FIXED — dataset dependent
 
-optimizer: torch.optim.AdamW
+optimizer: pytorch_optimizer.SPlus
 optimizer_config:
-  lr: 1.e-3
-  weight_decay: 1.e-2
+  lr: 1.e-1
+  eps: 1.e-10
 
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 scheduler_config:
-  T_max: 10                               # == epochs
-  eta_min: 1.e-5
+  total_steps: 150
+  upper_bound: 400
+  min_lr: 1.e-6
 
 epochs: 10
 batch_size: 128                           # Smaller for image data
@@ -263,7 +266,55 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-4
+      min: 1.e-3
+      max: 1.e+0
+      log: true
+  scheduler_config:
+    min_lr:
+      type: float
+      min: 1.e-7
+      max: 1.e-3
+      log: true
+```
+
+---
+
+## Alternative: AdamW + CosineAnnealingLR
+
+A documented alternative for fixed-horizon runs and small regression problems. In an equal-budget comparison on the template's MLP regression task (two replicate 40-trial studies per arm, HPO and final training both at 50 epochs) it reached the data's noise floor with test MSE 0.0028 / 0.0028 vs 0.0041 / 0.0063 for SPlus + ExpHyperbolicLR, with about 30× smaller seed spread. That setup is cosine's best case (`T_max` = run length) on a single toy task; with HPO shorter than final training, cosine's schedule changes shape while ExpHyperbolicLR is designed to transfer (not measured). Use it when the user asks or when it wins on their task.
+
+### run.yaml
+
+```yaml
+optimizer: torch.optim.AdamW
+optimizer_config:
+  lr: 1.e-2                              # HPO tunes this in [1e-4, 1e-1]
+  weight_decay: 1.e-2
+
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+scheduler_config:
+  T_max: 50                              # MUST equal epochs; never searched
+  eta_min: 1.e-6                         # HPO tunes this
+
+epochs: 50                               # Cosine changes with the run length: run HPO at the final epochs
+```
+
+### opt.yaml search_space
+
+```yaml
+search_space:
+  net_config:
+    nodes:
+      type: categorical
+      choices: [32, 64, 128]
+    layers:
+      type: int
+      min: 2
+      max: 5
+  optimizer_config:
+    lr:
+      type: float
+      min: 1.e-4                          # AdamW range; template best trials at ~1e-2
       max: 1.e-1
       log: true
   scheduler_config:
@@ -274,53 +325,7 @@ search_space:
       log: true
 ```
 
----
-
-## Alternative: SPlus + ExpHyperbolicLR
-
-The template default before 2026-11-29. It is still supported (`OptimizerModeCallback` switches SPlus between train and eval mode). On the template's MLP regression task it lost an equal-budget comparison to AdamW + cosine (test MSE 0.0041 / 0.0063 vs 0.0028 / 0.0028 over two replicate studies, with about 30× larger seed spread); use it when the user asks for it or when it wins on their task.
-
-### run.yaml
-
-```yaml
-optimizer: pytorch_optimizer.SPlus
-optimizer_config:
-  lr: 3.e-1                              # HPO tunes this; 0.3 worked for the template MLP
-  eps: 1.e-10
-
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
-scheduler_config:
-  total_steps: 150                       # Full training scale, NOT synced to HPO epochs
-  upper_bound: 400                       # Must be >= total_steps; fixed, not searched
-  min_lr: 1.e-6                          # HPO tunes this
-
-epochs: 10                               # Short HPO is fine (epoch-insensitive scheduler)
-```
-
-### opt.yaml search_space
-
-```yaml
-search_space:
-  net_config:
-    layers:
-      type: int
-      min: 2
-      max: 5
-  optimizer_config:
-    lr:
-      type: float
-      min: 1.e-3                          # SPlus range: [1e-3, 1e+0] ([1e-2, 1e+0] for MLPs like the template's)
-      max: 1.e+0                          # NEVER use [1e-5, 1e-2] for SPlus
-      log: true
-  scheduler_config:
-    min_lr:
-      type: float
-      min: 1.e-7
-      max: 1.e-3
-      log: true
-```
-
-**Note**: For best.yaml, set `total_steps` to the final `epochs` and keep `upper_bound` unchanged.
+**Note**: With CosineAnnealing, `T_max` MUST equal `epochs`. Adjust both together when switching between HPO and final training.
 
 ---
 

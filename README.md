@@ -72,8 +72,8 @@ project: MyProject
 device: cuda:0
 wandb: false                                          # W&B logging on/off (terminal + CSV always on)
 net: model.MLP                                         # any importlib-resolvable path
-optimizer: torch.optim.AdamW                           # template default (SPlus etc. also work)
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+optimizer: pytorch_optimizer.SPlus                     # template default (alternative: torch.optim.AdamW)
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler  # (alternative: CosineAnnealingLR)
 criterion: torch.nn.MSELoss
 data: recipes.regression.data.load_data                # plug in any load_data() here
 metrics: [mae, r2]                                     # extra val metrics, logged as val_mae, val_r2
@@ -84,18 +84,19 @@ net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 1.e-2
-  weight_decay: 1.e-2
+  lr: 3.e-1
+  eps: 1.e-10
 scheduler_config:
-  T_max: 50                                            # = epochs
-  eta_min: 1.e-6
+  total_steps: 50
+  upper_bound: 400                                     # fixed schedule geometry, not tuned
+  min_lr: 1.e-5
 ```
 
 All module paths are resolved via importlib. Three layers of validation run before a single GPU cycle is consumed:
 
 1. **Structural** — format checks, non-empty seeds, positive epochs/batch_size
 2. **Runtime** — CUDA availability, all import paths resolve
-3. **Semantic** — `T_max == epochs` for cosine, `upper_bound >= total_steps` for hyperbolic schedulers, lr positivity, unique seeds
+3. **Semantic** — `upper_bound >= total_steps` for hyperbolic schedulers, `T_max == epochs` for cosine, lr positivity, unique seeds
 
 ### Dual Logging
 
@@ -297,7 +298,7 @@ You: "Set up HPO for my FluxNet model, version 0.3"
 Agent: Creates configs/SolarFlux_v0.3/fluxnet_run.yaml
        Creates configs/SolarFlux_v0.3/fluxnet_opt.yaml
        Runs preflight to catch any config issues
-       Launches HPO with the template's AdamW + cosine defaults
+       Launches HPO with SPlus + ExpHyperbolicLR defaults
        Runs hpo-report to analyze results
        Runs hpo-finalize to re-check the top trials on fresh seeds
        Extracts the selected params → fluxnet_best.yaml
@@ -305,7 +306,7 @@ Agent: Creates configs/SolarFlux_v0.3/fluxnet_run.yaml
        Reports the held-out test loss with evaluate
 ```
 
-The skill encodes domain knowledge: the template default AdamW + cosine (and why it replaced SPlus + ExpHyperbolicLR on the template task), correct lr ranges for SPlus (1e-3 to 1e+0) if you choose it, why `total_steps` must not be synced to HPO `epochs` for hyperbolic schedulers, and how to interpret boundary warnings.
+The skill encodes domain knowledge: correct lr ranges for SPlus (1e-3 to 1e+0; 1e-2 to 1e+0 for MLPs like the template's), why `total_steps` must not be synced to HPO `epochs` for hyperbolic schedulers, when to use the AdamW + cosine alternative (fixed-horizon runs, small regression problems), and how to interpret boundary warnings.
 
 > See [`skills/pytorch-train/`](skills/pytorch-train/) for details.
 

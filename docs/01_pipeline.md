@@ -13,7 +13,7 @@ This chapter walks through a complete experiment lifecycle — from writing your
 
 One YAML file defines everything about an experiment: model architecture, optimizer, scheduler, dataset, training length, seeds. This is intentional — one file per experiment means you can reproduce any result by re-running one command with one config.
 
-Here is a complete annotated `run.yaml` for a regression task with SPlus + ExpHyperbolicLR. The template's own default (`configs/run_template.yaml`) is AdamW + `CosineAnnealingLR`, which won an equal-budget comparison on the template's regression task ([Chapter 4](04_hpo.html#template-default-adamw--cosine)); this walkthrough uses SPlus + ExpHyperbolicLR because it shows how to handle a schedule whose geometry (`total_steps`, `upper_bound`) must stay fixed during HPO. For AdamW + cosine, set `scheduler_config.T_max` equal to `epochs` in every config and tune `lr` and `eta_min` instead.
+Here is a complete annotated `run.yaml` for a regression task with SPlus + ExpHyperbolicLR, the template default (`configs/run_template.yaml`). AdamW + `CosineAnnealingLR` is a documented alternative for fixed-horizon runs ([Chapter 4](04_hpo.html#alternative-adamw--cosine)); with it, set `scheduler_config.T_max` equal to `epochs` in every config and tune `lr` and `eta_min` instead.
 
 ```yaml
 # ── Project Identification ──

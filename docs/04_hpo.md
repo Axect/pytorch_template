@@ -35,7 +35,7 @@ The search space is defined in a separate YAML file (e.g., `configs/optimize_tem
 | `float` | `min`, `max` | `log: true` | Continuous; use `log` for orders-of-magnitude ranges |
 | `categorical` | `choices` | — | Explicit list; use for architecture choices |
 
-The template's own `configs/optimize_template.yaml` targets its default optimizer, AdamW + `CosineAnnealingLR`: `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log), `nodes` in `{32, 64, 128}`, `layers` in `[2, 5]`, with `T_max` fixed to `epochs` (see [Template default: AdamW + cosine](#template-default-adamw--cosine)). If you choose `SPlus` + `ExpHyperbolicLR` instead, here is a complete, well-designed search space for that combination (HPO run config):
+Here is a complete, well-designed search space for the template's default `SPlus` + `ExpHyperbolicLR` combination (HPO run config). For the documented alternative, AdamW + `CosineAnnealingLR`, see [Alternative: AdamW + cosine](#alternative-adamw--cosine).
 
 ```yaml
 # configs/hpo.yaml
@@ -92,28 +92,9 @@ search_space:
 
 ---
 
-## Template default: AdamW + cosine
+## SPlus + ExpHyperbolicLR: Why 10 Epochs Is Enough
 
-`configs/run_template.yaml` uses `torch.optim.AdamW` (`lr: 1e-2`, `weight_decay: 1e-2`) with `torch.optim.lr_scheduler.CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1e-6`). Until 2026-11-29 the default was SPlus + ExpHyperbolicLR; both remain supported (`pytorch-optimizer` and `pytorch-scheduler` stay in the requirements, and `OptimizerModeCallback` still switches SPlus and ScheduleFree optimizers between train and eval mode).
-
-The switch followed an equal-budget comparison on the template's regression task (real GPU runs). Each arm ran 2 replicate HPO studies (sampler seeds 42 and 43) of 40 trials × 50 epochs on HPO seeds `[89, 231]`, with the template `PFLPruner`, the same `nodes`/`layers` space, and each optimizer's own `lr` range plus its final-LR parameter (`min_lr` / `eta_min`). `hpo-finalize` then re-trained the top 3 trials of every study on the same 5 fresh seeds (1001 … 5005):
-
-| Arm | Replicate | Best HPO val | Selected trial, fresh val (5 seeds) | Test MSE (95% CI) | Test R² |
-|---|---|---|---|---|---|
-| SPlus + ExpHyperbolicLR | 1 | 0.00389 | 0.00385 ± 0.00066 | 0.00407 ± 0.00079 | 0.9929 |
-| SPlus + ExpHyperbolicLR | 2 | 0.00446 | 0.00622 ± 0.00104 | 0.00631 ± 0.00123 | 0.9889 |
-| AdamW + cosine | 1 | 0.00250 | 0.00251 ± 0.00002 | 0.00285 ± 0.00005 | 0.9950 |
-| AdamW + cosine | 2 | 0.00251 | 0.00252 ± 0.00003 | 0.00281 ± 0.00003 | 0.9951 |
-
-The data's noise floor is 0.0025 (noise σ = 0.05). AdamW + cosine reached it in both replicates with about 30× smaller seed-to-seed spread, while the two SPlus replicates disagreed with each other. The best AdamW trials used `lr` ≈ 0.01 and 64 nodes, which the run-template defaults follow. The comparison also shows what `hpo-finalize`'s `seed_spread` catches: in AdamW replicate 2, the second candidate (HPO value 0.00252) had one fresh seed at 0.0157 against about 0.0025 for the others.
-
-This result is for the template's small MLP regression task; for other models SPlus may still be the better choice, so compare on your own task (an HPO per optimizer plus `hpo-finalize` with the same fresh seeds) before switching.
-
----
-
-## If You Use SPlus + ExpHyperbolicLR: Why 10 Epochs Is Enough
-
-This section applies when you choose SPlus + ExpHyperbolicLR (the template default before 2026-11-29).
+This section addresses the most important practical insight in this template. SPlus + ExpHyperbolicLR is the template default (`configs/run_template.yaml`: `lr: 0.3`, `eps: 1e-10`, `total_steps: 50`, `upper_bound: 400`, `min_lr: 1e-5`; `configs/optimize_template.yaml` searches `lr` in `[1e-2, 1.0]` and `min_lr` in `[1e-7, 1e-4]`, log, with `upper_bound` fixed).
 
 ### SPlus: wide lr range is correct
 
@@ -121,7 +102,7 @@ SPlus (from `pytorch_optimizer`) is a second-order-inspired optimizer that appli
 
 This is why the HPO range for `lr` must be `[1e-3, 1e+0]` (log scale). If you narrow it to `[1e-5, 1e-2]` — a reasonable range for Adam — you will miss the effective region entirely and HPO will return a suboptimal result. Do not change this range.
 
-The template's regression task shows how large the effect is (SPlus + ExpHyperbolicLR MLP, 50 epochs, data noise floor 0.0025). The original `run_template.yaml` default `lr: 1e-3` trained to a validation loss of 0.74 (R² about 0). On 5 fresh seeds per candidate, `lr: 0.1` reached 0.0254 ± 0.0042 (R² 0.951), `lr: 0.3` 0.0085 ± 0.0016 (R² 0.984, test 0.0089), and `lr: 0.5` 0.0071 ± 0.0039 with one seed at 0.0137; `lr: 0.3` with `upper_bound: 400` is a good SPlus starting point for this kind of MLP. In HPO, the search range `[1e-3, 1e-2]` put the best trial at its `1e-2` upper edge with only R² 0.08 (val 0.49); `[1e-3, 0.3]` reached 0.0069 with `lr` 0.27, still at the edge; `[0.03, 3]` reached 0.0045 with `lr` 0.67, inside the range. For SPlus on this task, search `lr` in `[1e-2, 1.0]` (log) and keep `upper_bound` fixed: in the two wide-`lr` studies the fANOVA importances were `lr` 0.726 / `min_lr` 0.272 / `layers` 0.001 / `upper_bound` 0.001 / `nodes` 0.000 and `lr` 0.744 / `min_lr` 0.110 / `nodes` 0.104 / `layers` 0.041 / `upper_bound` 0.000, so the best trials sitting at its upper edge were noise.
+The template's regression task shows how large the effect is (SPlus + ExpHyperbolicLR MLP, 50 epochs, data noise floor 0.0025). The original `run_template.yaml` default `lr: 1e-3` trained to a validation loss of 0.74 (R² about 0). On 5 fresh seeds per candidate, `lr: 0.1` reached 0.0254 ± 0.0042 (R² 0.951), `lr: 0.3` 0.0085 ± 0.0016 (R² 0.984, test 0.0089), and `lr: 0.5` 0.0071 ± 0.0039 with one seed at 0.0137. The template uses `lr: 0.3` (lower seed variance than 0.5) and `upper_bound: 400`. In HPO, the search range `[1e-3, 1e-2]` put the best trial at its `1e-2` upper edge with only R² 0.08 (val 0.49); `[1e-3, 0.3]` reached 0.0069 with `lr` 0.27, still at the edge; `[0.03, 3]` reached 0.0045 with `lr` 0.67, inside the range. `configs/optimize_template.yaml` therefore searches `lr` in `[1e-2, 1.0]` (log). It does not search `upper_bound`: in the two wide-`lr` studies the fANOVA importances were `lr` 0.726 / `min_lr` 0.272 / `layers` 0.001 / `upper_bound` 0.001 / `nodes` 0.000 and `lr` 0.744 / `min_lr` 0.110 / `nodes` 0.104 / `layers` 0.041 / `upper_bound` 0.000, so the best trials sitting at its upper edge were noise. It stays fixed in the run config, as the next section explains.
 
 ### ExpHyperbolicLR: epoch-insensitive ordering
 
@@ -141,6 +122,25 @@ This means you can set `epochs: 10` in the HPO run config and get reliable resul
 | `seeds` | `[42]` | `[58, 89, 231, 928, 814]` |
 
 The `upper_bound` stays the same in both runs because it controls the asymptotic behavior of the schedule, not the number of steps.
+
+---
+
+## Alternative: AdamW + cosine
+
+`torch.optim.AdamW` with `torch.optim.lr_scheduler.CosineAnnealingLR` is a documented alternative to the template default: `optimizer_config: {lr: 1e-2, weight_decay: 1e-2}`, `scheduler_config: {T_max: <epochs>, eta_min: 1e-6}`, and a search space of `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log), with `T_max` always equal to `epochs` and never searched.
+
+An equal-budget comparison on the template's regression task (real GPU runs) puts numbers on it. Each arm ran 2 replicate HPO studies (sampler seeds 42 and 43) of 40 trials × 50 epochs on HPO seeds `[89, 231]`, with the template `PFLPruner`, the same `nodes`/`layers` space, and each optimizer's own `lr` range plus its final-LR parameter (`min_lr` / `eta_min`). `hpo-finalize` then re-trained the top 3 trials of every study on the same 5 fresh seeds (1001 … 5005):
+
+| Arm | Replicate | Best HPO val | Selected trial, fresh val (5 seeds) | Test MSE (95% CI) | Test R² |
+|---|---|---|---|---|---|
+| SPlus + ExpHyperbolicLR | 1 | 0.00389 | 0.00385 ± 0.00066 | 0.00407 ± 0.00079 | 0.9929 |
+| SPlus + ExpHyperbolicLR | 2 | 0.00446 | 0.00622 ± 0.00104 | 0.00631 ± 0.00123 | 0.9889 |
+| AdamW + cosine | 1 | 0.00250 | 0.00251 ± 0.00002 | 0.00285 ± 0.00005 | 0.9950 |
+| AdamW + cosine | 2 | 0.00251 | 0.00252 ± 0.00003 | 0.00281 ± 0.00003 | 0.9951 |
+
+The data's noise floor is 0.0025 (noise σ = 0.05). On this task AdamW + cosine reached it in both replicates with about 30× smaller seed-to-seed spread; its best trials used `lr` ≈ 0.01 and 64 nodes. The comparison also shows what `hpo-finalize`'s `seed_spread` catches: in AdamW replicate 2, the second candidate (HPO value 0.00252) had one fresh seed at 0.0157 against about 0.0025 for the others.
+
+**Why it is not the default.** Both HPO and final training ran 50 epochs, which is cosine's best case (`T_max` equals the run length), and the task is a single 1-D toy regression. The template's workflow often runs HPO shorter than the final training (e.g. 10 vs 150 epochs above). ExpHyperbolicLR's curve is decoupled from the run length through `upper_bound`, so it is designed to transfer across that change, while a cosine schedule changes shape whenever `epochs` (and therefore `T_max`) changes; that case was not measured here. Use AdamW + cosine for fixed-horizon runs (HPO at the final epoch count) and for small regression problems like this one, and compare both on your own task (one HPO study per optimizer, then `hpo-finalize` with the same `--seeds`) before switching a project.
 
 ---
 
@@ -386,7 +386,7 @@ The HPO monitor has four tabs, navigable with `←→` or `Tab`:
 
 Once HPO completes and you have analyzed the results, create `best.yaml` for the final multi-seed run from the trial selected by `hpo-finalize` (or the HPO best trial if you skipped it).
 
-Start from your HPO run config and make the following changes. The example continues the SPlus + ExpHyperbolicLR setup from above; with the template default AdamW + cosine, copy `lr`, `eta_min` (and `layers`/`nodes`) from the selected trial instead and set `scheduler_config.T_max` to the final `epochs`.
+Start from your HPO run config and make the following changes. The example uses the template default SPlus + ExpHyperbolicLR; with the AdamW + cosine alternative, copy `lr`, `eta_min` (and `layers`/`nodes`) from the selected trial instead and set `scheduler_config.T_max` to the final `epochs`.
 
 ```yaml
 # best.yaml — final training run after HPO

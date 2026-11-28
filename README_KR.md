@@ -115,7 +115,7 @@ User: "FluxNet 모델 버전 0.3에 HPO 설정해줘"
 Agent: configs/SolarFlux_v0.3/fluxnet_run.yaml 생성
        configs/SolarFlux_v0.3/fluxnet_opt.yaml 생성
        preflight를 실행해 설정 오류 확인
-       템플릿 기본값(AdamW + cosine)으로 HPO 실행
+       최적 SPlus + ExpHyperbolicLR 기본값으로 HPO 실행
        hpo-report를 실행해 결과 분석
        hpo-finalize로 상위 트라이얼을 새 시드에서 재확인
        선택된 파라미터 추출 → fluxnet_best.yaml
@@ -123,7 +123,7 @@ Agent: configs/SolarFlux_v0.3/fluxnet_run.yaml 생성
        evaluate로 held-out test 손실 보고
 ```
 
-이 skill에는 도메인 지식이 내장되어 있습니다: 템플릿 기본값 AdamW + cosine(템플릿 과제에서 SPlus + ExpHyperbolicLR를 대체한 이유 포함), SPlus를 쓸 때의 올바른 lr 범위(일반적인 1e-5~1e-2가 아닌 1e-3~1e+0), hyperbolic 스케줄러에서 `total_steps`를 HPO `epochs`와 동기화해서는 안 되는 이유, 그리고 경계 경고를 해석하는 방법. 일일이 외우지 않아도 연구 수준의 기본값을 바로 활용할 수 있습니다.
+이 skill에는 도메인 지식이 내장되어 있습니다: SPlus의 올바른 lr 범위(일반적인 1e-5~1e-2가 아닌 1e-3~1e+0, 템플릿 같은 MLP에서는 1e-2~1e+0), hyperbolic 스케줄러에서 `total_steps`를 HPO `epochs`와 동기화해서는 안 되는 이유, AdamW + cosine 대안을 언제 쓰는지(학습 길이가 고정된 실행, 작은 회귀 문제), 그리고 경계 경고를 해석하는 방법. 일일이 외우지 않아도 연구 수준의 기본값을 바로 활용할 수 있습니다.
 
 > 자세한 내용은 [`skills/pytorch-train/`](skills/pytorch-train/)을 참조하십시오.
 
@@ -201,8 +201,8 @@ python -m cli analyze
 project: MyProject
 device: cuda:0
 net: model.MLP                                         # importlib으로 해석 가능한 임의의 경로
-optimizer: torch.optim.AdamW                           # 템플릿 기본값 (SPlus 등도 사용 가능)
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
+optimizer: pytorch_optimizer.SPlus                     # 템플릿 기본값 (대안: torch.optim.AdamW)
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler  # (대안: CosineAnnealingLR)
 criterion: torch.nn.MSELoss
 criterion_config: {}
 data: recipes.regression.data.load_data                # 임의의 load_data() 함수를 가리킴
@@ -214,11 +214,12 @@ net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 1.e-2
-  weight_decay: 1.e-2
+  lr: 3.e-1
+  eps: 1.e-10
 scheduler_config:
-  T_max: 50                                            # = epochs
-  eta_min: 1.e-6
+  total_steps: 50
+  upper_bound: 400                                     # 고정된 스케줄 형태, 튜닝하지 않음
+  min_lr: 1.e-5
 ```
 
 `data` 필드는 importlib을 통해 임의의 `load_data()` 함수를 가리킵니다. 한 줄만 바꾸면 데이터셋 교체 — `cli.py`나 `util.py` 수정 불필요.

@@ -906,7 +906,7 @@ Copy `$TEMPLATE_DIR/tests/test_methodology.py`. Update the `load_data` unpacking
 - `grep -c "def get_values" checkpoint.py`
 - `grep -c "cv_folds" util.py`
 
-Monitors, early stopping, `best.pt`, best-epoch weights, the HPO objective and the pruner can now use any configured validation metric (`val_<name>`) in its own direction. The trial value can penalize seed-fragile configurations, and `hpo-finalize` evaluates only the selected trial on test and can score candidates by K-fold cross-validation. The template default optimizer becomes AdamW + cosine (template config files only; see "configs"). With default settings (`monitor: val_loss`, `metric: val_loss`, `seed_aggregate: mean`) and an unchanged optimizer, training and trial values are unchanged.
+Monitors, early stopping, `best.pt`, best-epoch weights, the HPO objective and the pruner can now use any configured validation metric (`val_<name>`) in its own direction. The trial value can penalize seed-fragile configurations, and `hpo-finalize` evaluates only the selected trial on test and can score candidates by K-fold cross-validation. The template optimizer does not change (SPlus + ExpHyperbolicLR); AdamW + cosine is documented as an alternative. With default settings (`monitor: val_loss`, `metric: val_loss`, `seed_aggregate: mean`) training and trial values are unchanged.
 
 ### metrics.py
 
@@ -975,9 +975,10 @@ Copy from `$TEMPLATE_DIR/util.py`:
 
 ### configs
 
-- `configs/run_template.yaml`: the template default optimizer changes to `torch.optim.AdamW` (`lr: 1.e-2`, `weight_decay: 1.e-2`) with `torch.optim.lr_scheduler.CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1.e-6`), replacing SPlus + ExpHyperbolicLR (`lr: 3.e-1`, `total_steps`, `upper_bound: 400`, `min_lr`). Copy it from `$TEMPLATE_DIR` only if the project still uses the unmodified template file. Evidence (template regression task, 2 replicate 40-trial × 50-epoch HPO studies per arm, `hpo-finalize` top-3 on the same 5 fresh seeds): AdamW + cosine test MSE 0.00285 ± 0.00005 / 0.00281 ± 0.00003 at the 0.0025 noise floor vs SPlus 0.00407 ± 0.00079 / 0.00631 ± 0.00123, with about 30× smaller seed spread.
-- `configs/optimize_template.yaml`: search `lr` `[1e-4, 1e-1]` and `scheduler_config.eta_min` `[1e-7, 1e-4]` (log), `nodes` `{32, 64, 128}`, `layers` `[2, 5]` (the SPlus `lr` `[1e-2, 1.0]` and `min_lr` entries go away); add `seed_aggregate: mean`; the `objective` comment is generalized ("last-epoch value" / "best value per seed").
-- **Never silently change a user's optimizer or scheduler.** If the user's run/optimize configs (or their copies of the template files) use SPlus + ExpHyperbolicLR, keep them: SPlus remains supported and its search space must stay matched to it (an AdamW `lr` range on SPlus, or vice versa, wastes the study). Tell the user about the new default and the evidence, and offer an equal-budget comparison on their task (one HPO study per optimizer, then `hpo-finalize` with the same `--seeds`) before switching. If they switch, change `optimizer`, `optimizer_config`, `scheduler`, `scheduler_config` (`T_max` = `epochs`) and the optimize-config search space together, and start a new `study_name`.
+- `configs/run_template.yaml`: no change in M15. The template default stays SPlus + ExpHyperbolicLR with the M14 values (`lr: 3.e-1`, `eps: 1.e-10`, `total_steps: 50`, `upper_bound: 400` fixed, `min_lr: 1.e-5`).
+- `configs/optimize_template.yaml`: add `seed_aggregate: mean`; the `objective` comment is generalized ("last-epoch value" / "best value per seed"). The search space is unchanged from M14 (`lr` `[1e-2, 1.0]` and `min_lr` `[1e-7, 1e-4]` log, `nodes` `{32, 64, 128}`, `layers` `[2, 5]`, no `upper_bound`).
+- **AdamW + cosine alternative (documentation only).** `docs/04_hpo.md` now documents AdamW (`lr: 1e-2`, `weight_decay: 1e-2`) + `CosineAnnealingLR` (`T_max` = `epochs`, `eta_min: 1e-6`; search `lr` `[1e-4, 1e-1]`, `eta_min` `[1e-7, 1e-4]`) for fixed-horizon runs and small regression problems. On the template regression task, with HPO and final training both at 50 epochs, it reached the noise floor with about 30× smaller seed spread than SPlus; that is cosine's best case on a toy task, and runs with HPO shorter than final training were not measured.
+- **Never silently change a user's optimizer or scheduler.** Keep whatever the user's run/optimize configs use; the search space must stay matched to the optimizer (an AdamW `lr` range on SPlus, or vice versa, wastes the study). Mention the alternative and offer an equal-budget comparison on their task (one HPO study per optimizer, then `hpo-finalize` with the same `--seeds`) only if relevant. If they switch, change `optimizer`, `optimizer_config`, `scheduler`, `scheduler_config` and the optimize-config search space together, and start a new `study_name`.
 - **User run configs:** configs with `monitor: val_loss` keep working. A config with early stopping enabled whose `mode` contradicts its monitor (e.g. `mode: max` with `val_loss`), or a `checkpoint_config.mode` that contradicts `checkpoint_config.monitor`, now fails to load; fix the mode.
 - **User optimize configs:** to optimize a metric, set `metric: val_<name>` and the matching `direction` (e.g. `val_r2` + `maximize`) and make sure the run config lists the metric in `metrics:`. Suggest `seed_aggregate: mean_std` when the HPO uses 2+ seeds per trial and seed variance is large.
 
@@ -992,7 +993,7 @@ Copy the new test functions from `$TEMPLATE_DIR/tests/test_methodology.py` (`tes
 - `seed_aggregate: mean_std | worst` lets the trial value penalize seed-fragile configurations; the default `mean` keeps trial values as before.
 - `hpo-finalize` evaluates only the selected trial on the test split, reports `val_score`, sign-normalized `optimism`, `seed_spread` and `UNSTABLE` flags, and supports `--cv-folds K`. Its JSON keys changed.
 - `best_weights.pt` files written by M14 (without a `monitor` key) are treated as `val_loss` files and reused on `--resume` when the monitor is `val_loss`.
-- The template's `run_template.yaml` / `optimize_template.yaml` train AdamW + cosine instead of SPlus + ExpHyperbolicLR. User configs that name SPlus keep training SPlus.
+- `docs/04_hpo.md` documents AdamW + cosine as an alternative to the SPlus + ExpHyperbolicLR default; the template configs keep SPlus.
 
 ---
 

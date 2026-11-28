@@ -198,18 +198,19 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-4
-      max: 1.e-1
+      min: 1.e-2
+      max: 1.e+0
       log: true        # log-uniform sampling — essential for learning rates
   scheduler_config:
-    eta_min:           # CosineAnnealingLR floor; T_max is fixed (= epochs)
+    # upper_bound is not searched: the run config fixes it (400)
+    min_lr:
       type: float
       min: 1.e-7
       max: 1.e-4
       log: true
 ```
 
-**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients. The template search space matches the template's default optimizer, `torch.optim.AdamW` (`lr: 1e-2`, `weight_decay: 1e-2`) with `CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1e-6`): `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log), `nodes` in `{32, 64, 128}`, `layers` in `[2, 5]`. `T_max` is schedule geometry and stays equal to `epochs`, so it is not searched. AdamW + cosine replaced SPlus + ExpHyperbolicLR as the template default after an equal-budget HPO comparison on the template's regression task (see [Chapter 4](04_hpo.html#template-default-adamw--cosine)). If you switch to SPlus, use the SPlus ranges described there (`lr` `[1e-3, 1e+0]` or narrower, fixed `upper_bound`).
+**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients. The template search space matches the template's default optimizer, SPlus + ExpHyperbolicLR (`run_template.yaml`: `lr: 0.3`, `eps: 1e-10`, `total_steps: 50`, `upper_bound: 400`, `min_lr: 1e-5`). The ranges come from HPO studies on the template's regression task: with the earlier `lr` range `[1e-3, 1e-2]` the best trial sat at the upper edge with R² 0.08 (see [Chapter 4](04_hpo.html#splus-wide-lr-range-is-correct)). `upper_bound` is schedule geometry and is fixed in the run config, not searched: in the two studies with wide `lr` ranges its fANOVA importance was 0.001 and 0.000 (versus 0.73 and 0.74 for `lr`). For the documented alternative AdamW + `CosineAnnealingLR`, search `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log) and keep `T_max` equal to `epochs` (see [Chapter 4](04_hpo.html#alternative-adamw--cosine)).
 
 **Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. The template enables `multivariate` and `group` (joint modelling of interacting parameters such as `lr` and `min_lr`, including conditional spaces) and `constant_liar` (several workers sharing one storage do not propose the same point while trials are running); Optuna's `ExperimentalWarning` for these flags is suppressed. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given.
 
