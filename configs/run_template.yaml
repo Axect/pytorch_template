@@ -32,3 +32,13 @@ checkpoint_config:
   save_best: true
   monitor: val_loss
   mode: min
+training_config:            # all defaults = plain fp32 loop (omit the section to keep them)
+  grad_clip_norm: null      # e.g. 1.0 to clip the total gradient L2 norm
+  grad_accum_steps: 1       # micro-batches per optimizer step
+  amp: none                 # none | bf16 | fp16 (fp16 uses a GradScaler)
+  exclude_bias_norm_from_weight_decay: false
+  compile: false            # torch.compile via model.compile()
+  num_workers: 0            # DataLoader workers
+  pin_memory: null          # null = auto (true on CUDA)
+  deterministic: false      # torch.use_deterministic_algorithms(warn_only)
+  fast_tensor_loader: true  # batched indexing for TensorDataset (same batches as DataLoader)

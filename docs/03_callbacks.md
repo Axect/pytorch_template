@@ -88,9 +88,9 @@ Trainer.val_epoch()
 
 ### 3. `GradientMonitorCallback` — priority 12
 
-**What it does:** After each training batch, computes the L2 norm of all parameter gradients. Tracks the per-epoch maximum. Warns to the console if a batch's norm exceeds `warn_threshold` (default: `1e4`). Stores the epoch's maximum norm in `trainer._max_grad_norm`.
+**What it does:** Tracks the total gradient L2 norm of every optimizer step. The `Trainer` records it on device (after AMP unscaling, before clipping) in `trainer.step_grad_norms`. At epoch end the callback syncs **once**, stores the epoch maximum in `trainer._max_grad_norm`, and warns if any step exceeded `warn_threshold` (default: `1e4`). Previously this took one host sync per parameter per step. Trainers without `step_grad_norms` fall back to computing the norm in `on_train_step_end`, still on device.
 
-**When it fires:** `on_train_epoch_begin` (reset state), `on_train_step_end` (compute norm), `on_epoch_end` (store result)
+**When it fires:** `on_train_epoch_begin` (reset state), `on_train_step_end` (fallback only), `on_epoch_end` (sync + store result)
 
 **Why it matters:** Gradient explosion is hard to diagnose from loss curves alone — loss may not go NaN immediately, or may oscillate suspiciously. Monitoring gradient norms gives you an early warning and a continuous signal that W&B can visualize. It also provides data for diagnosing whether a learning rate is too high.
 

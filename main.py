@@ -1,6 +1,4 @@
-from torch.utils.data import DataLoader
-
-from util import run
+from util import run, build_dataloaders
 from config import RunConfig, OptimizeConfig
 
 import argparse
@@ -32,8 +30,7 @@ def main():
 
     # Load data
     ds_train, ds_val = base_config.load_data()
-    dl_train = DataLoader(ds_train, batch_size=base_config.batch_size, shuffle=True)
-    dl_val = DataLoader(ds_val, batch_size=base_config.batch_size, shuffle=False)
+    dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)
 
     # Run
     if args.optimize_config:

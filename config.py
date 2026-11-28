@@ -51,6 +51,25 @@ class CheckpointConfig:
 
 
 @dataclass
+class TrainingConfig:
+    """Training-loop options. Every default reproduces the original loop."""
+    grad_clip_norm: float | None = None   # clip total grad L2 norm (None = off)
+    grad_accum_steps: int = 1             # micro-batches per optimizer step
+    amp: str = "none"                     # "none" | "bf16" | "fp16" (autocast)
+    exclude_bias_norm_from_weight_decay: bool = False  # ndim<2 params -> wd 0
+    compile: bool = False                 # model.compile() (torch.compile)
+    num_workers: int = 0                  # DataLoader workers
+    pin_memory: bool | None = None        # None = auto (True on CUDA)
+    deterministic: bool = False           # torch.use_deterministic_algorithms
+    fast_tensor_loader: bool = True       # batched indexing for TensorDataset
+
+    # Fields that only affect speed/reproducibility mechanics, not the
+    # optimization itself; excluded from the resume config hash.
+    HASH_EXEMPT = ("compile", "num_workers", "pin_memory", "deterministic",
+                   "fast_tensor_loader")
+
+
+@dataclass
 class RunConfig:
     project: str
     device: str
@@ -74,6 +93,9 @@ class RunConfig:
     )
     monitor: str = "val_loss"
     wandb: bool = True
+    training_config: TrainingConfig = field(
+        default_factory=lambda: TrainingConfig()
+    )
 
     def __post_init__(self):
         # ── Convert dicts to dataclass instances ──
@@ -85,6 +107,8 @@ class RunConfig:
             self.checkpoint_config = CheckpointConfig(
                 **self.checkpoint_config
             )
+        if isinstance(self.training_config, dict):
+            self.training_config = TrainingConfig(**self.training_config)
 
         # ── Tier 1: Structural validation ──
         if self.epochs <= 0:
@@ -139,6 +163,16 @@ class RunConfig:
                 f"checkpoint_config mode must be 'min' or 'max', got "
                 f"'{self.checkpoint_config.mode}'"
             )
+
+        tc = self.training_config
+        if tc.grad_clip_norm is not None and tc.grad_clip_norm <= 0:
+            raise ValueError(f"grad_clip_norm must be > 0 or null, got {tc.grad_clip_norm}")
+        if not isinstance(tc.grad_accum_steps, int) or tc.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be an int >= 1, got {tc.grad_accum_steps}")
+        if tc.amp not in ("none", "bf16", "fp16"):
+            raise ValueError(f"amp must be 'none', 'bf16' or 'fp16', got '{tc.amp}'")
+        if tc.num_workers < 0:
+            raise ValueError(f"num_workers must be >= 0, got {tc.num_workers}")
 
         # ── Freeze the config ──
         object.__setattr__(self, '_frozen', True)
@@ -266,7 +300,19 @@ class RunConfig:
         module_name, class_name = self.optimizer.rsplit(".", 1)
         module = importlib.import_module(module_name)
         optimizer_class = getattr(module, class_name)
-        return optimizer_class(model.parameters(), **self.optimizer_config)
+        params = model.parameters()
+        if (self.training_config.exclude_bias_norm_from_weight_decay
+                and self.optimizer_config.get("weight_decay", 0)):
+            # Biases and norm-layer scales (ndim < 2) get no weight decay.
+            decay, no_decay = [], []
+            for p in model.parameters():
+                if p.requires_grad:
+                    (decay if p.ndim >= 2 else no_decay).append(p)
+            params = [
+                {"params": decay},
+                {"params": no_decay, "weight_decay": 0.0},
+            ]
+        return optimizer_class(params, **self.optimizer_config)
 
     def create_scheduler(self, optimizer):
         scheduler_module, scheduler_class = self.scheduler.rsplit(".", 1)
@@ -297,6 +343,16 @@ class RunConfig:
         name += f"_{abbreviate(self.scheduler.split('.')[-1])}"
         for k, v in self.scheduler_config.items():
             name += f"_{k[0]}_{v:.4e}" if isinstance(v, float) else f"_{k[0]}_{v}"
+        # Result-affecting training options get a suffix only when they differ
+        # from the defaults, so existing group names are unchanged but a run
+        # with e.g. amp/clipping is not mistaken for an already-completed one.
+        tc, default_tc = self.training_config, TrainingConfig()
+        abbrev = {"grad_clip_norm": "gc", "grad_accum_steps": "ga", "amp": "amp",
+                  "exclude_bias_norm_from_weight_decay": "nwd"}
+        for k, short in abbrev.items():
+            v = getattr(tc, k)
+            if v != getattr(default_tc, k):
+                name += f"_{short}_{v:.4e}" if isinstance(v, float) else f"_{short}_{v}"
         return name
 
     def gen_tags(self):

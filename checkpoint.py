@@ -63,8 +63,12 @@ def build_checkpoint_dict(model, optimizer, scheduler, epoch: int,
                           val_loss: float, metrics: dict,
                           early_stopping_state: Optional[dict] = None,
                           best_value: Optional[float] = None,
-                          config_hash: str = "") -> dict:
-    """Build a full training-state checkpoint dict."""
+                          config_hash: str = "", scaler=None) -> dict:
+    """Build a full training-state checkpoint dict.
+
+    ``scaler`` is the fp16 ``torch.amp.GradScaler`` (or None); its loss
+    scale is saved so a resumed run does not restart from the initial scale.
+    """
     ckpt = {
         "version": CHECKPOINT_VERSION,
         "epoch": epoch,
@@ -81,6 +85,8 @@ def build_checkpoint_dict(model, optimizer, scheduler, epoch: int,
         ckpt["early_stopping_state"] = early_stopping_state
     if best_value is not None:
         ckpt["best_value"] = best_value
+    if scaler is not None:
+        ckpt["scaler_state_dict"] = scaler.state_dict()
     return ckpt
 
 
@@ -88,18 +94,18 @@ def save_checkpoint(path: str, model, optimizer, scheduler, epoch: int,
                     val_loss: float, metrics: dict,
                     early_stopping_state: Optional[dict] = None,
                     best_value: Optional[float] = None,
-                    config_hash: str = "") -> None:
+                    config_hash: str = "", scaler=None) -> None:
     """Persist a full training-state checkpoint to disk."""
     ckpt = build_checkpoint_dict(
         model, optimizer, scheduler, epoch, val_loss, metrics,
-        early_stopping_state, best_value, config_hash,
+        early_stopping_state, best_value, config_hash, scaler=scaler,
     )
     atomic_torch_save(ckpt, path)
 
 
 def load_checkpoint(path: str, model, optimizer, scheduler,
                     device: str = "cpu", config_hash: str = "",
-                    restore_rng: bool = True) -> dict:
+                    restore_rng: bool = True, scaler=None) -> dict:
     """Load checkpoint and restore model/optimizer/scheduler/RNG state."""
     checkpoint = torch.load(path, map_location=device, weights_only=False)
 
@@ -124,6 +130,9 @@ def load_checkpoint(path: str, model, optimizer, scheduler,
 
     if "scheduler_state_dict" in checkpoint and hasattr(scheduler, "load_state_dict"):
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+
+    if scaler is not None and "scaler_state_dict" in checkpoint:
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
 
     if restore_rng and "rng_states" in checkpoint:
         restore_rng_states(checkpoint["rng_states"])
@@ -163,27 +172,28 @@ class CheckpointManager:
     def save_checkpoint(self, path: str, model, optimizer, scheduler,
                         epoch: int, val_loss: float, metrics: dict,
                         early_stopping_state: Optional[dict] = None,
-                        config_hash: str = "") -> None:
+                        config_hash: str = "", scaler=None) -> None:
         """Save a complete training checkpoint (instance wrapper)."""
         save_checkpoint(
             path, model, optimizer, scheduler, epoch, val_loss, metrics,
             early_stopping_state=early_stopping_state,
             best_value=self.best_value,
-            config_hash=config_hash,
+            config_hash=config_hash, scaler=scaler,
         )
 
     def load_checkpoint(self, path: str, model, optimizer, scheduler,
-                        device: str = "cpu", config_hash: str = "") -> dict:
+                        device: str = "cpu", config_hash: str = "",
+                        scaler=None) -> dict:
         """Load a checkpoint and restore all state (instance wrapper)."""
         return load_checkpoint(
             path, model, optimizer, scheduler, device=device,
-            config_hash=config_hash,
+            config_hash=config_hash, scaler=scaler,
         )
 
     def maybe_save(self, epoch: int, model, optimizer, scheduler,
                    val_loss: float, metrics: dict,
                    early_stopping_state: Optional[dict] = None,
-                   config_hash: str = "") -> None:
+                   config_hash: str = "", scaler=None) -> None:
         """Conditionally save best/periodic checkpoints. `latest_model.pt`
         is handled by `LatestModelCallback`, not here."""
         # Periodic checkpoint
@@ -191,7 +201,7 @@ class CheckpointManager:
             path = os.path.join(self.run_dir, f"checkpoint_epoch_{epoch}.pt")
             self.save_checkpoint(path, model, optimizer, scheduler,
                                  epoch, val_loss, metrics,
-                                 early_stopping_state, config_hash)
+                                 early_stopping_state, config_hash, scaler=scaler)
             self._cleanup_old_checkpoints()
 
         # Best model checkpoint
@@ -200,7 +210,7 @@ class CheckpointManager:
             path = os.path.join(self.run_dir, "best.pt")
             self.save_checkpoint(path, model, optimizer, scheduler,
                                  epoch, val_loss, metrics,
-                                 early_stopping_state, config_hash)
+                                 early_stopping_state, config_hash, scaler=scaler)
 
     @staticmethod
     def _epoch_of(path: str) -> int:

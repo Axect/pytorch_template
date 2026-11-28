@@ -187,6 +187,13 @@ class LossPredictionCallback(TrainingCallback):
             trainer._loss_prediction = None
 
 
+def _trainer_scaler(trainer):
+    """The trainer's fp16 GradScaler, or None (any other object is ignored)."""
+    import torch
+    scaler = getattr(trainer, "scaler", None)
+    return scaler if isinstance(scaler, torch.amp.GradScaler) else None
+
+
 def _losses_finite(train_loss: float, val_loss: float) -> bool:
     return math.isfinite(train_loss) and math.isfinite(val_loss)
 
@@ -209,39 +216,52 @@ class NaNDetectionCallback(TrainingCallback):
 
 
 class GradientMonitorCallback(TrainingCallback):
-    """Monitors gradient norms to detect exploding gradients."""
+    """Monitors total gradient norms to detect exploding gradients.
+
+    Uses the per-optimizer-step norms the ``Trainer`` keeps on device
+    (``trainer.step_grad_norms``) and syncs **once per epoch**. Trainers
+    without that attribute fall back to computing the norm here, still on
+    device (no per-parameter ``.item()``).
+    """
     priority = 12  # After OptimizerModeCallback (10)
 
     def __init__(self, warn_threshold: float = 1e4):
         self.warn_threshold = warn_threshold
-        self._step_grad_norms: list[float] = []
+        self._fallback_norms: list = []
         self.epoch_max_grad_norms: list[float] = []
-        self._current_epoch_max = 0.0
 
     def on_train_epoch_begin(self, trainer, epoch, **kwargs):
-        self._step_grad_norms = []
-        self._current_epoch_max = 0.0
+        self._fallback_norms = []
 
     def on_train_step_end(self, trainer, batch_idx, loss, **kwargs):
-        total_norm = 0.0
-        for param in trainer.model.parameters():
-            if param.grad is not None:
-                total_norm += param.grad.norm().item() ** 2
-        total_norm = total_norm ** 0.5
-
-        self._step_grad_norms.append(total_norm)
-        self._current_epoch_max = max(self._current_epoch_max, total_norm)
-
-        if total_norm > self.warn_threshold:
-            from tqdm import tqdm
-            tqdm.write(
-                f"[GradientMonitor] grad norm {total_norm:.2e} "
-                f"exceeds threshold {self.warn_threshold:.2e} at batch {batch_idx}"
-            )
+        if hasattr(trainer, "step_grad_norms"):
+            return  # Trainer already records the norm of every optimizer step
+        import torch
+        grads = [p.grad for p in trainer.model.parameters() if p.grad is not None]
+        if grads:
+            self._fallback_norms.append(torch.nn.utils.get_total_norm(grads).detach())
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
-        self.epoch_max_grad_norms.append(self._current_epoch_max)
-        trainer._max_grad_norm = self._current_epoch_max
+        import torch
+        norms = getattr(trainer, "step_grad_norms", None)
+        if norms is None:
+            norms = self._fallback_norms
+        if norms:
+            stacked = torch.stack([n.float() for n in norms])
+            max_norm, n_over = torch.stack(
+                [stacked.max(), (stacked > self.warn_threshold).sum().float()]
+            ).tolist()  # single host sync
+        else:
+            max_norm, n_over = 0.0, 0
+        if n_over:
+            from tqdm import tqdm
+            tqdm.write(
+                f"[GradientMonitor] epoch {epoch}: max grad norm {max_norm:.2e} "
+                f"exceeds threshold {self.warn_threshold:.2e} "
+                f"in {int(n_over)}/{len(norms)} steps"
+            )
+        self.epoch_max_grad_norms.append(max_norm)
+        trainer._max_grad_norm = max_norm
 
 
 class OverfitDetectionCallback(TrainingCallback):
@@ -309,6 +329,7 @@ class CheckpointCallback(TrainingCallback):
         self.checkpoint_manager.maybe_save(
             epoch, trainer.model, trainer.optimizer, trainer.scheduler,
             val_loss, metrics, early_stopping_state, self.config_hash,
+            scaler=_trainer_scaler(trainer),
         )
 
 
@@ -473,4 +494,5 @@ class LatestModelCallback(TrainingCallback):
             early_stopping_state=early_stopping_state,
             best_value=best_value,
             config_hash=self.config_hash,
+            scaler=_trainer_scaler(trainer),
         )

@@ -601,7 +601,7 @@ Copy from `$TEMPLATE_DIR/tests/`: the new `tests/test_pruner.py`, plus the new t
 
 ---
 
-## M12: HPO Pruner Persistence + Optuna Reporting + Objective (v12 → current)
+## M12: HPO Pruner Persistence + Optuna Reporting + Objective (v12 → v13)
 
 **Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
 - `grep -c "def sync_with_study" pruner.py`
@@ -677,6 +677,87 @@ Copy the new test functions from `$TEMPLATE_DIR/tests/test_pruner.py` (sync/pers
 - `objective: best` is available. The default `final` keeps the old objective value.
 - `preflight` warns when `total_steps` != `epochs`.
 - A restarted seeded study proposes new parameters instead of repeating its first trials.
+
+---
+
+## M13: Training Options + Fast Data Path (v13 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "class TrainingConfig" config.py`
+- `grep -c "class FastTensorLoader" util.py`
+- `grep -c "step_grad_norms" util.py`
+
+All new options default to the previous behavior. With default settings, results are bit-identical to v13 (same `metrics.csv` losses and `model.pt`).
+
+### config.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/config.py`:
+- New dataclass `TrainingConfig`. Fields: `grad_clip_norm`, `grad_accum_steps`, `amp`, `exclude_bias_norm_from_weight_decay`, `compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`; class attribute `HASH_EXEMPT`.
+- `RunConfig.training_config: TrainingConfig` field (dict → dataclass conversion in `__post_init__`, plus validation of clip/accum/amp/num_workers).
+- `RunConfig.create_optimizer`: optional no-decay param group for `ndim < 2` params.
+- `RunConfig.gen_group_name`: appends `_gc_/_ga_/_amp_/_nwd_` suffixes only for non-default values.
+
+### provenance.py
+
+**Action:** Modify existing file
+
+- Add `_normalize_training_config(config_dict)` and call it in `compute_config_hash`. It drops `HASH_EXEMPT` fields, and drops the whole section when the rest are defaults. **Required:** without it, every existing run's hash changes and `--resume` refuses old checkpoints.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+Copy from `$TEMPLATE_DIR/util.py`:
+- `_AMP_DTYPES`, `make_grad_scaler(amp, device)`.
+- `Trainer`:
+  - new constructor kwargs `grad_clip_norm`, `grad_accum_steps`, `amp`, `scaler`;
+  - new methods `_autocast`, `_grads`, `_optimizer_step`;
+  - the rewritten `train_epoch` (accumulation with true group size, scaler, `step_grad_norms`) and `val_epoch` (device-side float64 accumulation, one sync).
+  - **If the user customized `train_epoch`**, port only these pieces: the `_optimizer_step()` call (which replaces `zero_grad/backward/step`), the `_autocast()` context, and `self.step_grad_norms = []` at the start of the epoch.
+- `_resolve_tensor_dataset`, `FastTensorLoader`, `_seed_worker`, `build_dataloaders(run_config, ds_train, ds_val)`.
+- `run()`:
+  - read `tc = run_config.training_config`;
+  - `torch.use_deterministic_algorithms` when `tc.deterministic`;
+  - create `scaler = make_grad_scaler(tc.amp, device)` **before** `load_checkpoint(..., scaler=scaler)`;
+  - `model.compile()` when `tc.compile`;
+  - pass `grad_clip_norm/grad_accum_steps/amp/scaler` to `Trainer`.
+- Add `import contextlib`.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+- Replace `GradientMonitorCallback` (it consumes `trainer.step_grad_norms` and syncs once per epoch; device-side fallback for trainers without that attribute).
+- Add the `_trainer_scaler(trainer)` helper; `CheckpointCallback` and `LatestModelCallback` pass `scaler=_trainer_scaler(trainer)`.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+- `build_checkpoint_dict`, `save_checkpoint`, `load_checkpoint`, `CheckpointManager.save_checkpoint/load_checkpoint/maybe_save` take `scaler=None`. When given, `scaler_state_dict` is saved and restored.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- Replace the two `DataLoader(...)` lines in the `train` path with `dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)` (import from `util`).
+
+### configs
+
+- `configs/run_template.yaml` gains a documented `training_config:` section. **User configs:** no change required (the section is optional).
+
+### Tests
+
+Copy `$TEMPLATE_DIR/tests/test_training_options.py`.
+
+### Behavior summary
+
+- Host syncs per epoch drop from about (#params+1)×steps to about steps+2. In the template config, measured `.item()` calls went from 363 to 34 per epoch.
+- For tensor datasets, `FastTensorLoader` removes per-sample Python indexing (template run, CPU: about 24% faster end to end) with identical batches.
+- New opt-in options: gradient clipping, gradient accumulation, bf16/fp16 AMP (scaler state is checkpointed), no-decay groups for bias/norm, `torch.compile`, DataLoader workers/pinning, deterministic algorithms.
+- Existing runs keep their config hash and group name.
 
 ---
 
