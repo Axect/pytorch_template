@@ -9,12 +9,16 @@ Usage:
     python cli.py doctor
     python cli.py analyze --project MyProject --group exp1 --seed 42
     python cli.py hpo-report --db MyProject_Opt.db
+    python cli.py hpo-finalize config.yaml optimize.yaml --top-k 3 --n-seeds 5
+    python cli.py evaluate --project MyProject_Final --group <group> --split test
 """
 
 import json as json_lib
+import math
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="PyTorch Template CLI")
@@ -25,7 +29,7 @@ console = Console()
 
 def _render_preflight_results(results: dict, json_output: bool):
     if json_output:
-        console.print(json_lib.dumps(results, indent=2))
+        typer.echo(json_lib.dumps(results, indent=2))
         return
 
     table = Table(title="Pre-flight Check", show_lines=True)
@@ -65,7 +69,7 @@ def _render_hpo_report(report: dict):
     best = report["best_trial"]
     console.print(f"\n[bold green]Best Trial #{best['number']}[/bold green]")
     console.print(f"  Value: {best['value']}")
-    console.print(f"  Group: {best['group_name']}")
+    console.print(f"  Group: {escape(best['group_name'])}")
     for k, v in best["params"].items():
         console.print(f"  {k}: {v}")
 
@@ -87,16 +91,47 @@ def _render_hpo_report(report: dict):
         top_table = Table(title=f"Top {len(report['top_k'])} Trials", show_lines=True)
         top_table.add_column("#", style="bold")
         top_table.add_column("Value")
+        top_table.add_column("seed std (n)")
         param_keys = list(report["top_k"][0]["params"].keys())
         for key in param_keys:
             top_table.add_column(key)
         for t in report["top_k"]:
-            row = [str(t["number"]), f"{t['value']:.6f}"]
+            spread = (f"{t['seed_std']:.2g} ({t['n_seeds']})"
+                      if t.get("seed_std") is not None else "n/a")
+            row = [str(t["number"]), f"{t['value']:.6f}", spread]
             for key in param_keys:
                 val = t["params"].get(key, "")
                 row.append(f"{val:.4e}" if isinstance(val, float) else str(val))
             top_table.add_row(*row)
         console.print(top_table)
+
+    if report.get("notes"):
+        console.print("\n[bold yellow]Caveats:[/bold yellow]")
+        for note in report["notes"]:
+            console.print(f"  [yellow]{note}[/yellow]")
+
+
+def _trial_seed_values(trial, db: str, objective: str = "final") -> list[float]:
+    """Per-seed objective values of an HPO trial from its seed_manifest.json.
+
+    The HPO project directory is the database name without ``.db``
+    (``create_study`` writes ``<project>_Opt.db`` and trains into
+    ``runs/<project>_Opt``).
+    """
+    import os
+    group = trial.user_attrs.get("group_name")
+    if not group:
+        return []
+    project = os.path.splitext(os.path.basename(db))[0]
+    path = os.path.join("runs", project, group, "seed_manifest.json")
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        seeds = json_lib.load(f).get("completed_seeds", {})
+    if objective == "best":
+        return [float(e.get("metrics", {}).get("best_val_loss", e["val_loss"]))
+                for e in seeds.values()]
+    return [float(e["val_loss"]) for e in seeds.values()]
 
 
 @app.command()
@@ -119,7 +154,8 @@ def train(
         if device:
             base_config = base_config.with_overrides(device=device)
 
-        ds_train, ds_val = base_config.load_data()
+        # The test split, if any, is only used by `evaluate` / `hpo-finalize`.
+        ds_train, ds_val, _ = base_config.load_splits()
         dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)
 
         if optimize_config:
@@ -134,12 +170,9 @@ def train(
 
             def objective(trial, base_config, opt_config, dl_train, dl_val):
                 params = opt_config.suggest_params(trial)
-
-                overrides = {"project": f"{base_config.project}_Opt"}
-                for category, category_params in params.items():
-                    overrides[category] = category_params
-
-                trial_config = base_config.with_overrides(**overrides)
+                trial_config = opt_config.trial_run_config(
+                    base_config, params, project=f"{base_config.project}_Opt",
+                )
                 group_name = trial_config.gen_group_name()
                 group_name += f"[{trial.number}]"
 
@@ -170,7 +203,7 @@ def train(
             for key, value in trial.params.items():
                 console.print(f"    {key}: {value}")
             console.print(
-                f"  Path: runs/{base_config.project}_Opt/{trial.user_attrs['group_name']}"
+                f"  Path: runs/{base_config.project}_Opt/{escape(trial.user_attrs['group_name'])}"
             )
         else:
             run(base_config, dl_train, dl_val, resume=resume)
@@ -256,9 +289,19 @@ def preflight(
 
     # Check 4: Data loading
     try:
-        ds_train, ds_val = config.load_data()
+        ds_train, ds_val, ds_test = config.load_splits()
         dl_train = DataLoader(ds_train, batch_size=config.batch_size, shuffle=True)
-        add_check("Data loading", "PASS", f"train={len(ds_train)}, val={len(ds_val)}")
+        sizes = f"train={len(ds_train)}, val={len(ds_val)}"
+        if ds_test is not None:
+            sizes += f", test={len(ds_test)}"
+        add_check("Data loading", "PASS", sizes)
+        if ds_test is None:
+            add_check(
+                "Held-out test split", "WARN",
+                "data function returns (train, val) only: the val split drives early "
+                "stopping, pruning and HPO selection, so it cannot give an unbiased "
+                "final estimate; return (train, val, test)",
+            )
     except Exception as e:
         add_check("Data loading", "FAIL", str(e))
         _render_preflight_results(results, json_output)
@@ -483,18 +526,33 @@ def hpo_report(
 
         best = study.best_trial
 
-        # Parameter importance
+        # Parameter importance (fANOVA; needs scikit-learn). A failure is
+        # reported as a caveat instead of silently showing no importances.
         importances: dict = {}
+        importance_error = None
         if len(completed) >= 2:
             try:
-                importances = optuna.importance.get_param_importances(study)
-            except Exception:
-                pass
+                importances = {
+                    k: float(v)
+                    for k, v in optuna.importance.get_param_importances(study).items()
+                }
+            except Exception as e:
+                importance_error = f"{type(e).__name__}: {e}"
+
+        opt = OptimizeConfig.from_yaml(opt_config) if opt_config else None
+        objective_kind = opt.objective if opt else "final"
+        notes: list[str] = []
+        if importance_error:
+            notes.append(f"parameter importance unavailable ({importance_error})")
+        if importances and len(completed) < 30:
+            notes.append(
+                f"parameter importance from {len(completed)} completed trials is "
+                "unstable (fANOVA needs roughly 30+); treat it as a hint"
+            )
 
         # Boundary check
         boundary_warnings: list[str] = []
-        if opt_config:
-            opt = OptimizeConfig.from_yaml(opt_config)
+        if opt:
             for category, params in opt.search_space.items():
                 for param_name, param_cfg in params.items():
                     full_key = f"{category}_{param_name}"
@@ -502,23 +560,50 @@ def hpo_report(
                         best_val = best.params[full_key]
                         if param_cfg["type"] in ("int", "float"):
                             low, high = param_cfg["min"], param_cfg["max"]
-                            range_size = high - low
-                            if range_size > 0:
-                                margin = range_size * 0.05
-                                if best_val <= low + margin:
+                            # Within 5% of the range from an edge; log-scaled
+                            # parameters are measured in log space (a linear
+                            # margin flags 6.7e-6 as "at the lower edge" of
+                            # [1e-7, 1e-3]).
+                            to_axis = math.log if param_cfg.get("log") and low > 0 else float
+                            lo, hi, val = to_axis(low), to_axis(high), to_axis(best_val)
+                            if hi - lo > 0:
+                                margin = (hi - lo) * 0.05
+                                if val <= lo + margin:
                                     boundary_warnings.append(
                                         f"{full_key}={best_val} at LOWER boundary "
                                         f"[{low}, {high}]"
                                     )
-                                elif best_val >= high - margin:
+                                elif val >= hi - margin:
                                     boundary_warnings.append(
                                         f"{full_key}={best_val} at UPPER boundary "
                                         f"[{low}, {high}]"
                                     )
 
-        # Top-K
+        # Top-K, with the seed-to-seed spread of each trial's objective
         sorted_trials = sorted(completed, key=lambda t: t.value)
         top_trials = sorted_trials[:top_k]
+        top_rows = []
+        for t in top_trials:
+            vals = _trial_seed_values(t, db, objective_kind)
+            std = None
+            if len(vals) >= 2 and all(math.isfinite(v) for v in vals):
+                m = sum(vals) / len(vals)
+                std = math.sqrt(sum((v - m) ** 2 for v in vals) / (len(vals) - 1))
+            top_rows.append({"number": t.number, "value": t.value, "params": t.params,
+                             "seed_std": std, "n_seeds": len(vals)})
+        if len(top_rows) >= 2 and top_rows[0]["seed_std"] is not None:
+            gap = top_rows[1]["value"] - top_rows[0]["value"]
+            sem = top_rows[0]["seed_std"] / math.sqrt(top_rows[0]["n_seeds"])
+            if gap < 2 * sem:
+                notes.append(
+                    f"best and runner-up differ by {gap:.3g}, less than 2 standard "
+                    f"errors of the best trial's seed mean ({2 * sem:.3g})"
+                )
+        notes.append(
+            "the best value is the minimum over many noisy trials on the same seeds "
+            "and validation split, so it is optimistic; run `hpo-finalize` to "
+            "re-train the top trials on fresh seeds and report the test split"
+        )
 
         report = {
             "study_name": study_name,
@@ -537,14 +622,12 @@ def hpo_report(
             },
             "importances": importances,
             "boundary_warnings": boundary_warnings,
-            "top_k": [
-                {"number": t.number, "value": t.value, "params": t.params}
-                for t in top_trials
-            ],
+            "top_k": top_rows,
+            "notes": notes,
         }
 
         if json_output:
-            console.print(json_lib.dumps(report, indent=2, default=str))
+            typer.echo(json_lib.dumps(report, indent=2, default=str))
         else:
             _render_hpo_report(report)
 
@@ -555,6 +638,24 @@ def hpo_report(
         raise typer.Exit(code=1)
 
 
+def _render_eval(result: dict, title: str):
+    """Per-seed table + mean ± std (95% CI) summary of an evaluate_group result."""
+    keys = list(result["summary"])
+    table = Table(title=title, show_lines=False)
+    table.add_column("seed")
+    for k in keys:
+        table.add_column(k, justify="right")
+    for seed, r in result["seeds"].items():
+        table.add_row(seed, *(f"{r[k]:.6g}" if r is not None else "missing" for k in keys))
+    summ = result["summary"]
+    table.add_row(
+        "[bold]mean ± std[/bold]",
+        *(f"{summ[k]['mean']:.6g} ± {summ[k]['std']:.2g}" for k in keys),
+    )
+    table.add_row("95% CI ±", *(f"{summ[k]['ci95']:.2g}" for k in keys))
+    console.print(table)
+
+
 @app.command()
 def analyze(
     project: str = typer.Option(None, help="Project name (non-interactive)"),
@@ -562,18 +663,9 @@ def analyze(
     seed: str = typer.Option(None, help="Seed (non-interactive)"),
     device: str = typer.Option("cpu", help="Device for analysis"),
 ):
-    """Analyze a trained model — interactive or non-interactive."""
+    """Validation loss + metrics of one trained seed (config's criterion)."""
     try:
-        import torch
-        import torch.nn.functional as F
-        from torch.utils.data import DataLoader
-
-        from util import (
-            select_project,
-            select_group,
-            select_seed,
-            load_model,
-        )
+        from util import select_project, select_group, select_seed, evaluate_group
 
         if project is None:
             console.print("Select a project:")
@@ -586,28 +678,99 @@ def analyze(
             seed = select_seed(project, group)
 
         console.print(
-            f"[bold]Analyzing[/bold] {project}/{group}/{seed} on [cyan]{device}[/cyan]"
+            f"[bold]Analyzing[/bold] {project}/{escape(group)}/{seed} on [cyan]{device}[/cyan]"
         )
+        result = evaluate_group(project, group, split="val", device=device, seeds=[seed])
+        _render_eval(result, f"val split (n={result['n_samples']})")
 
-        model, config = load_model(project, group, seed)
-        model = model.to(device)
-        model.eval()
+    except Exception:
+        console.print_exception()
+        raise typer.Exit(code=1)
 
-        _, ds_val = config.load_data()
-        dl_val = DataLoader(ds_val, batch_size=config.batch_size, shuffle=False)
 
-        total_loss = 0.0
-        count = 0
-        with torch.inference_mode():
-            for x, y in dl_val:
-                x, y = x.to(device), y.to(device)
-                y_pred = model(x)
-                loss = F.mse_loss(y_pred, y)
-                total_loss += loss.item()
-                count += 1
+@app.command()
+def evaluate(
+    project: str = typer.Option(None, help="Project name (interactive if omitted)"),
+    group: str = typer.Option(None, help="Group name (interactive if omitted)"),
+    split: str = typer.Option("test", help="Data split: train | val | test"),
+    device: str = typer.Option("cpu", help="Device for evaluation"),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+):
+    """Evaluate every seed of a run group on a split (default: held-out test).
 
-        avg_loss = total_loss / count if count > 0 else float("inf")
-        console.print(f"Validation MSE Loss: [bold]{avg_loss:.6f}[/bold]")
+    Reports per-seed loss/metrics and mean ± std with a 95% t-interval. Use the
+    test split once, for the model you already selected on validation.
+    """
+    try:
+        from util import select_project, select_group, evaluate_group
+
+        if project is None:
+            console.print("Select a project:")
+            project = select_project()
+        if group is None:
+            console.print("Select a group:")
+            group = select_group(project)
+        result = evaluate_group(project, group, split=split, device=device)
+        if json_output:
+            typer.echo(json_lib.dumps(result, indent=2, default=str))
+        else:
+            _render_eval(result, escape(f"{project}/{group} — {split} split (n={result['n_samples']})"))
+
+    except Exception:
+        console.print_exception()
+        raise typer.Exit(code=1)
+
+
+@app.command("hpo-finalize")
+def hpo_finalize(
+    run_config: str = typer.Argument(..., help="Base run config used for the HPO"),
+    optimize_config: str = typer.Argument(..., help="Optimization config of the study"),
+    top_k: int = typer.Option(3, help="Number of best trials to re-evaluate"),
+    n_seeds: int = typer.Option(5, help="Number of fresh seeds per trial"),
+    seeds: str = typer.Option(None, help="Comma-separated fresh seeds (overrides --n-seeds)"),
+    device: str = typer.Option(None, help="Device override (e.g. 'cuda:0')"),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+):
+    """Re-train the top-k HPO trials on fresh seeds; select on val, report test.
+
+    The study's best value is optimistic (best of many noisy trials on the same
+    seeds and validation split). This gives each candidate an independent
+    fresh-seed validation estimate for selection and a held-out test estimate.
+    """
+    try:
+        import optuna
+        from config import RunConfig, OptimizeConfig
+        from util import finalize_study
+
+        base = RunConfig.from_yaml(run_config)
+        if device:
+            base = base.with_overrides(device=device)
+        opt = OptimizeConfig.from_yaml(optimize_config)
+        study = optuna.load_study(
+            study_name=opt.study_name, storage=f"sqlite:///{base.project}_Opt.db",
+        )
+        seed_list = [int(s) for s in seeds.split(",")] if seeds else None
+        report = finalize_study(base, opt, study, top_k=top_k, seeds=seed_list,
+                                n_seeds=n_seeds, device=device)
+        if json_output:
+            typer.echo(json_lib.dumps(report, indent=2, default=str))
+            return
+
+        table = Table(title=f"hpo-finalize: {report['study']} (fresh seeds {report['seeds']})")
+        for col in ("trial", "HPO value", "fresh val (mean ± std)", "optimism",
+                    "test (mean ± 95% CI)"):
+            table.add_column(col, justify="right")
+        for c in report["candidates"]:
+            v = c["val"]["summary"]["loss"]
+            t = c["test"]["summary"]["loss"] if c["test"] else None
+            mark = " *" if c["trial"] == report["selected_trial"] else ""
+            table.add_row(
+                f"{c['trial']}{mark}", f"{c['hpo_value']:.6g}",
+                f"{v['mean']:.6g} ± {v['std']:.2g}", f"{c['optimism']:+.3g}",
+                f"{t['mean']:.6g} ± {t['ci95']:.2g}" if t else "no test split",
+            )
+        console.print(table)
+        console.print(f"* selected on fresh-seed val. Report: {report['path']}")
 
     except Exception:
         console.print_exception()

@@ -39,6 +39,10 @@ seeds: [42]                               # Single seed for HPO speed
 criterion: torch.nn.MSELoss
 criterion_config: {}
 
+# ── Data + Validation Metrics ──
+data: util.load_data                      # must return (train, val, test)
+metrics: [mae, r2]                        # logged every epoch as val_mae, val_r2
+
 # ── Early Stopping (disabled for HPO) ──
 early_stopping_config:
   enabled: false
@@ -71,16 +75,21 @@ direction: minimize
 # ── Sampler ──
 sampler:
   name: optuna.samplers.TPESampler
-  # kwargs:
-  #   n_startup_trials: 10               # Uncomment to customize
+  kwargs:
+    multivariate: true                    # joint model of interacting params (lr x min_lr)
+    group: true                           # needed with multivariate for conditional spaces
+    constant_liar: true                   # parallel workers: avoid duplicate proposals
+    # n_startup_trials: 10               # Uncomment to customize
 
 # ── Pruner ──
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10                  # Run first N trials without pruning
-    n_warmup_epochs: 5                    # Train N epochs before pruning is enabled
-    top_k: 10                             # Compare against top K trials
+    n_warmup_epochs: 2                    # Hard minimum (template 5 for 50 epochs); rank check gates the rest
+    top_k: 10                             # Prune only trials worse than all top K (same epoch, same seed)
+    rank_rho_min: 0.8                     # Spearman(value at this epoch, final value) over completed trials
+    # min_rank_trials: 5                  # Completed trials needed for the rank check
     # target_epoch: defaults to run.yaml epochs (set automatically)
 
 # ── Search Space ──
@@ -143,6 +152,14 @@ seeds: [58, 89, 231, 928, 814]           # Multi-seed for statistical significan
 criterion: torch.nn.MSELoss
 criterion_config: {}
 
+# ── Data + Validation Metrics ──
+data: util.load_data                      # must return (train, val, test)
+metrics: [mae, r2]
+
+# ── Saved model (optional) ──
+training_config:
+  restore_best_weights: false             # true: model.pt = lowest-val_loss epoch
+
 # ── Early Stopping (recommended for long training) ──
 early_stopping_config:
   enabled: true
@@ -191,6 +208,9 @@ seeds: [42]
 criterion: torch.nn.CrossEntropyLoss      # Classification loss
 criterion_config: {}
 
+data: recipes.classification.data.load_data   # train/val + official FashionMNIST test set
+metrics: [accuracy]                       # logged every epoch as val_accuracy
+
 early_stopping_config:
   enabled: false
   patience: 10
@@ -219,13 +239,18 @@ direction: minimize
 
 sampler:
   name: optuna.samplers.TPESampler
+  kwargs:
+    multivariate: true
+    group: true
+    constant_liar: true
 
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10
-    n_warmup_epochs: 5
+    n_warmup_epochs: 2                    # hard minimum; the rank check gates pruning
     top_k: 10
+    rank_rho_min: 0.8
     # target_epoch: defaults to run.yaml epochs
 
 search_space:
@@ -318,8 +343,11 @@ search_space:
 | `seeds` | list[int] | Yes | Random seeds for reproducibility |
 | `criterion` | str | Yes | Module.Class path for loss function |
 | `criterion_config` | dict | Yes | Kwargs passed to loss constructor (often `{}`) |
+| `data` | str | No | Module.function path of the data loader (default `util.load_data`); returns `(train, val, test)` or `(train, val)` |
+| `metrics` | list[str] | No | Validation metrics logged as `val_<name>`: `mse`, `mae`, `r2`, `accuracy`, or `module.Class` (default `[]`; not part of the config hash) |
 | `early_stopping_config` | dict | No | See below |
 | `checkpoint_config` | dict | No | See below |
+| `training_config` | dict | No | Training-loop options; `restore_best_weights: true` saves the lowest-`val_loss` epoch as `model.pt` (default `false`; implied by HPO `objective: best`) |
 
 ### early_stopping_config
 

@@ -58,9 +58,11 @@ Trainer.val_epoch()
 
 **Priority** determines execution order within each event. A callback with priority 5 runs before one with priority 80 when both respond to the same hook. This ordering is essential when callbacks communicate — the producer must run before the consumer.
 
+**Validation metrics.** When the run config lists `metrics:` (e.g. `[mae, r2]`), `Trainer.val_epoch` collects the predictions of the whole validation set, computes each metric once on the concatenated tensors (so non-additive metrics such as R² are exact), and passes them as the `metrics` argument of `on_val_end` and `on_epoch_end`, keyed `val_<name>`. Logging callbacks write them as extra columns. Without `metrics:` the dict is empty.
+
 ---
 
-## All 12 Built-in Callbacks
+## All 13 Built-in Callbacks
 
 ### 1. `NaNDetectionCallback` — priority 5
 
@@ -104,13 +106,13 @@ GradientMonitorCallback(warn_threshold=1e2)  # stricter, for sensitive architect
 
 ### 4. `LossPredictionCallback` — priority 70
 
-**What it does:** Accumulates validation losses epoch by epoch. After epoch 10, fits an exponential curve `L(t) = A * exp(K * t)` to the loss history and extrapolates to `max_epochs`. Stores the predicted final loss (as `-log10`) in `trainer._loss_prediction`.
+**What it does:** Accumulates validation losses epoch by epoch. From epoch 10 on, calls `util.predict_final_loss`, which fits a shifted exponential `L(t) = a * exp(-b * t) + c` by least squares to the raw tail of the history (the last `max(10, ceil(2n/3))` of the `n` epochs; for each rate `b`, `(a, c)` has a closed form, and `b` is found on a 48-point log grid in `[1/max_epochs, 2]` refined by golden-section search) and evaluates it at the last epoch, `t = max_epochs - 1`. Stores the predicted final loss (raw loss units) in `trainer._loss_prediction`.
 
 **When it fires:** `on_val_end`
 
-**Why it matters:** During HPO, you often cannot afford to run every trial to completion. The loss prediction gives a forward-looking signal: if the predicted final loss is already worse than the current best, the trial is likely a waste of compute even before the pruner acts. The prediction is logged to W&B as `predicted_final_loss`.
+**Why it matters:** The prediction is an estimate of where the run will end, useful when watching a long run or comparing HPO trials by eye. The prediction is logged to W&B and `metrics.csv` as `predicted_final_loss`. It is for reporting only: `PFLPruner` decides on same-epoch values (see [Chapter 4](04_hpo.html#pfl-pruner)), because pruning on extrapolated values cut good trials in real HPO studies.
 
-**Note:** The prediction is `None` for the first 10 epochs (insufficient data for a reliable fit). If the exponential fit fails or produces a non-finite result, the callback falls back to `-log10(last_val_loss)`.
+**Note:** The prediction is `None` before epoch 10. The early transient is left out of the fit because it rarely follows the same exponential as the tail, and the lower bound `b >= 1/max_epochs` keeps a noisy, nearly linear tail from being extrapolated over the whole horizon. A noise-free exponential tail is recovered exactly. With fewer than 10 points or non-finite values, or if the fit is not finite, the last observed loss is returned. The earlier EMA + 3-anchor fit used unequally spaced anchors with an equal-spacing formula and overestimated the final loss early in training (by 195% after 11 of 50 epochs for `e^{-0.05 t} + 0.1`), which made slowly converging but better curves look worse.
 
 ---
 
@@ -135,7 +137,7 @@ Setting `window_size=1` makes detection hair-trigger (any single-epoch divergenc
 
 **What it does:** At the end of each epoch, logs a dict to W&B containing:
 - `train_loss`, `val_loss`, `lr` (always)
-- Any extra `metrics` passed from the trainer
+- `val_<name>` validation metrics from the run config's `metrics:` list
 - `max_grad_norm` (if `GradientMonitorCallback` has run)
 - `overfit_gap_ratio` (if `OverfitDetectionCallback` fired)
 - `predicted_final_loss` (if `LossPredictionCallback` has a prediction)
@@ -191,7 +193,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 10. `CSVLoggingCallback` — priority 81
 
-**What it does:** Writes a CSV file (`metrics.csv`) with one row per epoch containing `epoch`, `train_loss`, `val_loss`, `lr`, and any available diagnostic metrics (`max_grad_norm`, `overfit_gap_ratio`, `predicted_final_loss`). The file is flushed after every epoch for real-time access.
+**What it does:** Writes a CSV file (`metrics.csv`) with one row per epoch containing `epoch`, `train_loss`, `val_loss`, `lr`, the `val_<name>` validation metrics, and any available diagnostic metrics (`max_grad_norm`, `overfit_gap_ratio`, `predicted_final_loss`). The file is flushed after every epoch for real-time access.
 
 **When it fires:** `on_train_begin` (opens file), `on_epoch_end` (writes row), `on_train_end` (closes file)
 
@@ -216,6 +218,16 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 **When it fires:** `on_epoch_end`
 
 **Why it matters:** Always active regardless of `checkpoint_config`. This is the resume entry point: `python -m cli train <config> --resume` reads `latest_model.pt` and continues each non-completed seed from `epoch + 1` with optimizer/scheduler/RNG bit-exactly restored. The checkpoint is written in `on_epoch_end`, before `Trainer.train` steps the scheduler for that epoch, so `run()` replays that one `scheduler.step()` after loading; the resumed LR schedule and loss curve then match an uninterrupted run. To consume it as plain weights, do `torch.load("latest_model.pt", weights_only=False)["model_state_dict"]`.
+
+---
+
+### 13. `BestWeightsCallback` — priority 93
+
+**What it does:** Keeps the weights of the lowest-`val_loss` epoch on disk. Whenever a finite `val_loss` improves on the best so far, it atomically writes `{"epoch", "val_loss", "model_state_dict"}` to `best_weights.pt` in the seed's run directory. After training, `run()` loads it and writes `model.pt` from that epoch.
+
+**When it fires:** `on_epoch_end`. Added only when `training_config.restore_best_weights` is true or the HPO objective is `best`.
+
+**Why it matters:** `model.pt` normally holds the last epoch. With `objective: best` the reported value is each seed's lowest validation loss, so without this callback the saved model would not be the model the number belongs to. With `restore_best_weights`, it also gives a usable model after late overfitting without enabling full checkpointing. On `--resume` the file and its best value are reloaded; a fresh (non-resumed) run deletes a stale file from an earlier attempt. The best-epoch restore takes precedence over the divergence fallback to `latest_model.pt`. Its priority (93) is below `LatestModelCallback` (96), so a crash between the two writes re-trains that epoch on resume instead of losing a best-epoch update.
 
 ---
 
@@ -277,7 +289,7 @@ The convention is that producer callbacks write to `trainer._<name>` and consume
 |---|---|---|---|
 | `trainer._max_grad_norm` | `GradientMonitorCallback` (priority 12) | `WandbLoggingCallback` / `TUILoggingCallback` / `CSVLoggingCallback` | Max gradient L2 norm for the current epoch |
 | `trainer._overfit_gap_ratio` | `OverfitDetectionCallback` (priority 75) | `WandbLoggingCallback` / `CSVLoggingCallback` | `val_loss / train_loss` when divergence is detected; `None` otherwise |
-| `trainer._loss_prediction` | `LossPredictionCallback` (priority 70) | `WandbLoggingCallback` / `TUILoggingCallback` / `CSVLoggingCallback` | Predicted final loss as `-log10(L)` |
+| `trainer._loss_prediction` | `LossPredictionCallback` (priority 70) | `WandbLoggingCallback` / `TUILoggingCallback` / `CSVLoggingCallback` | Predicted final loss (raw loss units), `None` before epoch 10 |
 
 Priority ordering enforces the producer-before-consumer contract. `GradientMonitorCallback` at priority 12 always finishes its `on_epoch_end` before `WandbLoggingCallback` at priority 80 starts its `on_epoch_end`. The `hasattr` guard on the consumer side means that if the producer callback is not present (e.g., in a minimal test setup), the consumer silently skips that metric rather than raising `AttributeError`.
 

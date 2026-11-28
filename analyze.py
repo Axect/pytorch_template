@@ -1,9 +1,7 @@
 import torch
-import torch.nn.functional as F
 import numpy as np
 import matplotlib.pyplot as plt
 import scienceplots
-import beaupy
 from rich.console import Console
 
 from util import (
@@ -12,30 +10,25 @@ from util import (
     select_seed,
     select_device,
     load_model,
-    load_data,
     load_study,
     load_best_model,
+    evaluate_model,
 )
 
 
-def test_model(model, dl_val, device):
+def predict(model, dataset, device, batch_size=256):
+    """Predictions and targets for a whole dataset (for custom analysis/plots)."""
+    from torch.utils.data import DataLoader
     model.eval()
-    total_loss = 0
-    all_preds = []
-    all_targets = []
-    with torch.no_grad():
-        for x, y in dl_val:
-            x, y = x.to(device), y.to(device)
-            y_pred = model(x)
-            loss = F.mse_loss(y_pred, y)
-            total_loss += loss.item()
-            all_preds.extend(y_pred.cpu().numpy())
-            all_targets.extend(y.cpu().numpy())
-    return total_loss / len(dl_val), all_preds, all_targets
+    preds, targets = [], []
+    with torch.inference_mode():
+        for x, y in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+            preds.append(model(x.to(device)).cpu())
+            targets.append(y)
+    return torch.cat(preds).numpy(), torch.cat(targets).numpy()
 
 
 def main():
-    # Test run
     console.print("[bold green]Analyzing the model...[/bold green]")
     console.print("Select a project to analyze:")
     project = select_project()
@@ -54,12 +47,19 @@ def main():
     # device = select_device()
     # model = model.to(device)
 
-    _, dl_val = load_data()  # Assuming this is implemented in util.py
+    # Validation split: the one used for model selection. Evaluate the held-out
+    # test split only for the final, already-selected model
+    # (`python -m cli evaluate --split test`).
+    _, ds_val, _ = config.load_splits()
+    result = evaluate_model(
+        model, ds_val, config.create_criterion(), device=device,
+        batch_size=config.batch_size, metric_names=config.metrics,
+    )
+    console.print(f"Validation ({result['n']} samples): {result}")
 
-    val_loss, preds, targets = test_model(model, dl_val, device)
-    print(f"Validation Loss: {val_loss}")
+    preds, targets = predict(model, ds_val, device, config.batch_size)
 
-    # Additional custom analysis can be added here
+    # Additional custom analysis can be added here (preds, targets: numpy arrays)
     # ...
 
 

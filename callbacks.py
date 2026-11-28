@@ -498,3 +498,45 @@ class LatestModelCallback(TrainingCallback):
             config_hash=self.config_hash,
             scaler=_trainer_scaler(trainer),
         )
+
+
+class BestWeightsCallback(TrainingCallback):
+    """Keeps the model weights of the lowest-``val_loss`` epoch on disk.
+
+    Writes ``{"epoch", "val_loss", "model_state_dict"}`` to ``save_path``
+    (atomically) whenever a finite ``val_loss`` improves on the best so far.
+    ``run()`` uses it to write ``model.pt`` from the best epoch when
+    ``training_config.restore_best_weights`` is set or the objective is
+    ``"best"``, so the saved model is the one the reported value belongs to.
+    The file persists across ``--resume``; a fresh (non-resumed) run discards
+    a stale file from an earlier attempt.
+    """
+    # Before LatestModelCallback (96): a crash between the two writes then
+    # re-trains that epoch on resume instead of losing a best-epoch update.
+    priority = 93
+
+    def __init__(self, save_path: str, resume: bool = False):
+        import os
+        import torch
+        self.save_path = save_path
+        self.best_value = math.inf
+        self.best_epoch: int | None = None
+        if os.path.exists(save_path):
+            if resume:
+                state = torch.load(save_path, map_location="cpu", weights_only=False)
+                self.best_value = float(state["val_loss"])
+                self.best_epoch = int(state["epoch"])
+            else:
+                os.remove(save_path)
+
+    def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
+        if not _losses_finite(train_loss, val_loss) or not val_loss < self.best_value:
+            return
+        from checkpoint import atomic_torch_save
+        self.best_value = float(val_loss)
+        self.best_epoch = int(epoch)
+        atomic_torch_save(
+            {"epoch": epoch, "val_loss": self.best_value,
+             "model_state_dict": trainer.model.state_dict()},
+            self.save_path,
+        )

@@ -60,18 +60,19 @@ net_config:
 
 ## Adding a Custom Data Loader
 
-The `data` field in the config is a dotted path to a function that returns `(train_dataset, val_dataset)` — two `torch.utils.data.Dataset` objects. That is the entire contract.
+The `data` field in the config is a dotted path to a function that returns `(train_dataset, val_dataset, test_dataset)` — three `torch.utils.data.Dataset` objects. That is the entire contract.
 
 ```python
 # recipes/my_task/data.py
 import torch
 from torch.utils.data import TensorDataset, random_split
 
-def load_data(n: int = 5000, split_ratio: float = 0.8, seed: int = 42):
+def load_data(n: int = 5000, split_ratio: float = 0.8, seed: int = 42,
+              test_ratio: float = 0.1):
     """Load or generate data for my task.
 
     Returns:
-        (train_dataset, val_dataset): two PyTorch Dataset objects.
+        (train_dataset, val_dataset, test_dataset): three PyTorch Dataset objects.
     """
     torch.manual_seed(seed)
 
@@ -82,10 +83,21 @@ def load_data(n: int = 5000, split_ratio: float = 0.8, seed: int = 42):
     dataset = TensorDataset(x, y)
 
     train_size = int(n * split_ratio)
-    val_size = n - train_size
+    test_size = int(n * test_ratio)
+    val_size = n - train_size - test_size
     generator = torch.Generator().manual_seed(seed)
-    return random_split(dataset, [train_size, val_size], generator=generator)
+    return random_split(dataset, [train_size, val_size, test_size], generator=generator)
 ```
+
+The three splits have different jobs:
+
+- **train** — gradient updates.
+- **val** — every decision during training and HPO: early stopping, best checkpoints, `restore_best_weights`, pruning, the sampler, and trial selection. Because it is used to choose, its loss is an optimistic estimate.
+- **test** — only the final evaluation of an already-selected model (`python -m cli evaluate --split test`, `hpo-finalize`). Never select on it.
+
+`random_split` draws one permutation of all `n` samples and slices it in order, so with the same `seed` and `split_ratio` the train subset is exactly the one a two-way `[train_size, n - train_size]` split would give: adding a test split only takes samples away from validation. If your dataset ships an official test set (like FashionMNIST in `recipes/classification/data.py`), return that as the third item and split train/val from the training set.
+
+A function that returns only `(train_dataset, val_dataset)` still works: `RunConfig.load_splits()` then reports `test = None`, `preflight` shows a WARN, and `evaluate --split test` / the test column of `hpo-finalize` are unavailable.
 
 Reference it in the config:
 
@@ -93,7 +105,7 @@ Reference it in the config:
 data: recipes.my_task.data.load_data
 ```
 
-`RunConfig.load_data()` calls this function with no arguments, so all parameters must have defaults. If you need to pass arguments (e.g., a file path), use a closure or a partial function defined at module level:
+`RunConfig.load_data()` calls this function with no arguments, so all parameters must have defaults (training code calls it through `RunConfig.load_splits()`, which normalizes the return value to three items). If you need to pass arguments (e.g., a file path), use a closure or a partial function defined at module level:
 
 ```python
 # Wrapping a data loader that needs external arguments
@@ -101,8 +113,8 @@ import functools
 
 DATA_PATH = "/data/my_dataset.csv"
 
-def _load_from_path(path, split_ratio=0.8, seed=42):
-    # ... load from CSV
+def _load_from_path(path, split_ratio=0.8, seed=42, test_ratio=0.1):
+    # ... load from CSV, return (train, val, test)
     pass
 
 load_data = functools.partial(_load_from_path, DATA_PATH)
@@ -165,7 +177,17 @@ criterion_config:
 
 ## Adding Custom Metrics
 
-The `MetricRegistry` in `metrics.py` computes additional metrics alongside the training loss. Built-in options are `"mse"`, `"mae"`, and `"r2"`. To add your own, write a `Metric` subclass:
+The `MetricRegistry` in `metrics.py` computes additional metrics alongside the training loss. Built-in options are `"mse"`, `"mae"`, `"r2"`, and `"accuracy"` (top-1 accuracy of class logits `[N, C]` against integer labels `[N]` or one-hot targets `[N, C]`). The usual way to use them is the `metrics:` field of the run config:
+
+```yaml
+metrics: [mae, r2]                                  # regression
+metrics: [accuracy]                                 # classification
+metrics: [mse, recipes.my_task.metrics.MAPEMetric]  # custom via importlib path
+```
+
+Each name must be a built-in or a dotted `module.Class` path; anything else is rejected when the config is loaded. The field only affects logging, so it is excluded from the config hash and can be added to an existing run without breaking `--resume`.
+
+To add your own, write a `Metric` subclass:
 
 ```python
 # recipes/my_task/metrics.py
@@ -181,7 +203,7 @@ class MAPEMetric(Metric):
         return ((y_pred - y_true).abs() / (y_true.abs() + eps)).mean().item() * 100.0
 ```
 
-Then reference it in any code that builds a `MetricRegistry`:
+The registry can also be built directly, for example in a custom analysis script:
 
 ```python
 from metrics import MetricRegistry
@@ -196,7 +218,7 @@ results = registry.compute(y_pred, y_true)
 # results = {"mse": 0.012, "r2": 0.987, "mape": 3.45}
 ```
 
-Metrics are computed on the validation set at the end of each epoch. The `name` attribute on the class is what appears as the key in the results dict and in W&B logs.
+During training, `Trainer.val_epoch` concatenates the predictions of the whole validation set and computes every metric once at the end of each epoch (not averaged over batches, so non-additive metrics such as R² are exact). The results are logged as `val_<name>`, where `<name>` is the class's `name` attribute, in `metrics.csv`, W&B, and the TUI. `python -m cli analyze` and `python -m cli evaluate` report the same metrics on a whole split, with per-sample weighted loss (`util.evaluate_model`).
 
 ---
 
@@ -214,7 +236,7 @@ Callbacks let you inject behavior at specific points in the training loop withou
 | `on_epoch_end` | End of each epoch | `epoch`, `train_loss`, `val_loss`, `metrics` |
 | `on_train_end` | After the last epoch | — |
 
-The `priority` attribute controls execution order: **lower number runs first**. Built-in callbacks use priorities 5–95.
+The `priority` attribute controls execution order: **lower number runs first**. Built-in callbacks use priorities 5–96.
 
 Here is a complete example that logs to a CSV file:
 
@@ -300,6 +322,7 @@ optimizer: pytorch_optimizer.SPlus
 scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 criterion: torch.nn.MSELoss
 criterion_config: {}
+metrics: [mae, r2]
 epochs: 150
 batch_size: 256
 seeds: [42]
@@ -344,7 +367,7 @@ cp -r recipes/regression/ recipes/my_task/
 
 The two built-in recipes demonstrate the pattern concretely:
 
-- `recipes/regression/`: sine wave fitting with a 1D MLP, MSE loss, synthetic data.
-- `recipes/classification/`: FashionMNIST with a simple CNN, cross-entropy loss, `torchvision` download.
+- `recipes/regression/`: sine wave fitting with a 1D MLP, MSE loss, synthetic data split 80/10/10 into train/val/test, `metrics: [mae, r2]`.
+- `recipes/classification/`: FashionMNIST with a simple CNN, cross-entropy loss, `torchvision` download, the official test set as the test split, `metrics: [accuracy]`.
 
 Use them as starting points and replace the model and data loader for your task.

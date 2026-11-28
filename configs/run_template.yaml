@@ -11,14 +11,15 @@ net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 1.e-3 # Must contain dot for float
+  lr: 3.e-1 # SPlus takes normalized steps: lr 1e-3 barely trains this MLP (val 0.74, R2 ~0); 0.3 -> R2 0.98. Must contain dot for float
   eps: 1.e-10
 scheduler_config:
   total_steps: 50
-  upper_bound: 250
+  upper_bound: 400
   min_lr: 1.e-5
 criterion: torch.nn.MSELoss
 criterion_config: {}
+metrics: []  # extra validation metrics logged as val_<name>: mse, mae, r2, accuracy, or module.Class
 data: util.load_data
 early_stopping_config:
   enabled: false
@@ -42,3 +43,4 @@ training_config:            # all defaults = plain fp32 loop (omit the section t
   pin_memory: null          # null = auto (true on CUDA)
   deterministic: false      # torch.use_deterministic_algorithms(warn_only)
   fast_tensor_loader: true  # batched indexing for TensorDataset (same batches as DataLoader)
+  restore_best_weights: false  # model.pt = lowest-val_loss epoch (implied by HPO objective: best)

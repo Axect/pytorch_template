@@ -35,7 +35,7 @@ def tiny_model(sample_config):
 def tiny_dataset():
     """Create a tiny synthetic dataset (100 samples)."""
     torch.manual_seed(42)
-    train_dataset, val_dataset = load_data(n=100)
+    train_dataset, val_dataset, _ = load_data(n=100)
     return train_dataset, val_dataset
 
 

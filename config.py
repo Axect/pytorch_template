@@ -4,6 +4,7 @@ import optuna
 import yaml
 import importlib
 import inspect
+import warnings
 
 
 # ── Duplicate-key-detecting YAML loader ──────────────────────────────────────
@@ -62,11 +63,13 @@ class TrainingConfig:
     pin_memory: bool | None = None        # None = auto (True on CUDA)
     deterministic: bool = False           # torch.use_deterministic_algorithms
     fast_tensor_loader: bool = True       # batched indexing for TensorDataset
+    restore_best_weights: bool = False    # model.pt = lowest-val_loss epoch
 
-    # Fields that only affect speed/reproducibility mechanics, not the
-    # optimization itself; excluded from the resume config hash.
+    # Fields that do not change the optimization trajectory (speed and
+    # reproducibility mechanics, which weights model.pt holds); excluded from
+    # the resume config hash.
     HASH_EXEMPT = ("compile", "num_workers", "pin_memory", "deterministic",
-                   "fast_tensor_loader")
+                   "fast_tensor_loader", "restore_best_weights")
 
 
 @dataclass
@@ -96,6 +99,10 @@ class RunConfig:
     training_config: TrainingConfig = field(
         default_factory=lambda: TrainingConfig()
     )
+    # Validation metrics logged every epoch next to val_loss (metrics.csv,
+    # W&B): built-in names ("mse", "mae", "r2", "accuracy") or dotted paths
+    # to a ``metrics.Metric`` subclass. Logging only; not part of the hash.
+    metrics: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         # ── Convert dicts to dataclass instances ──
@@ -173,6 +180,15 @@ class RunConfig:
             raise ValueError(f"amp must be 'none', 'bf16' or 'fp16', got '{tc.amp}'")
         if tc.num_workers < 0:
             raise ValueError(f"num_workers must be >= 0, got {tc.num_workers}")
+        from metrics import MetricRegistry
+        if not isinstance(self.metrics, list):
+            raise ValueError(f"metrics must be a list, got {type(self.metrics).__name__}")
+        for name in self.metrics:
+            if name not in MetricRegistry.BUILTIN and "." not in str(name):
+                raise ValueError(
+                    f"unknown metric '{name}': use one of "
+                    f"{sorted(MetricRegistry.BUILTIN)} or a module.Class path"
+                )
 
         # ── Freeze the config ──
         object.__setattr__(self, '_frozen', True)
@@ -334,6 +350,24 @@ class RunConfig:
         load_fn = getattr(module, func_name)
         return load_fn()
 
+    def load_splits(self):
+        """``(train, val, test)`` from the data function; ``test`` is ``None``
+        when the function returns only ``(train, val)``.
+
+        The test split is for the final, one-time evaluation of a selected
+        model (``cli evaluate --split test``, ``cli hpo-finalize``); training,
+        early stopping, checkpoints, pruning and HPO only see train/val.
+        """
+        splits = tuple(self.load_data())
+        if len(splits) == 2:
+            return splits[0], splits[1], None
+        if len(splits) == 3:
+            return splits
+        raise ValueError(
+            f"data function '{self.data}' must return (train, val) or "
+            f"(train, val, test), got {len(splits)} items"
+        )
+
     def gen_group_name(self):
         name = f"{self.net.split('.')[-1]}"
         for k, v in self.net_config.items():
@@ -454,7 +488,11 @@ class OptimizeConfig:
             accepts_seed = False
         if accepts_seed:
             sampler_kwargs.setdefault("seed", self.seed + seed_offset)
-        return sampler_class(**sampler_kwargs)
+        # TPE's multivariate / group / constant_liar are flagged experimental
+        # by Optuna but are the recommended settings; don't warn every run.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
+            return sampler_class(**sampler_kwargs)
 
     def create_pruner(self):
         if not self.pruner:
@@ -534,6 +572,18 @@ class OptimizeConfig:
                         f"{category}_{param}", param_config["choices"]
                     )
         return params
+
+    def trial_run_config(self, base_config: "RunConfig", params: dict,
+                         project: str) -> "RunConfig":
+        """RunConfig of one HPO trial: ``params`` (from :meth:`suggest_params`,
+        ``{category: {name: value}}``) deep-merged into ``base_config``."""
+        overrides = {"project": project}
+        overrides.update(params)
+        return base_config.with_overrides(**overrides)
+
+    def params_of(self, frozen_trial) -> dict:
+        """Rebuild the :meth:`suggest_params` dict of a finished trial."""
+        return self.suggest_params(optuna.trial.FixedTrial(frozen_trial.params))
 
     def grid_search_space(self):
         params = {}

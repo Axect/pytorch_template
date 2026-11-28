@@ -682,7 +682,7 @@ Copy the new test functions from `$TEMPLATE_DIR/tests/test_pruner.py` (sync/pers
 
 ---
 
-## M13: Training Options + Fast Data Path (v13 → current)
+## M13: Training Options + Fast Data Path (v13 → v14)
 
 **Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
 - `grep -c "class TrainingConfig" config.py`
@@ -759,6 +759,140 @@ Copy `$TEMPLATE_DIR/tests/test_training_options.py`.
 - Host syncs per epoch drop from about (#params+1)×steps to about steps+2. In the template config, measured `.item()` calls went from 363 to 34 per epoch.
 - For tensor datasets, `FastTensorLoader` removes per-sample Python indexing (template run, CPU: about 24% faster end to end) with identical batches.
 - New opt-in options: gradient clipping, gradient accumulation, bf16/fp16 AMP (scaler state is checkpointed), no-decay groups for bias/norm, `torch.compile`, DataLoader workers/pinning, deterministic algorithms.
+- Existing runs keep their config hash and group name.
+
+---
+
+## M14: Evaluation Methodology (v14 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "def load_splits" config.py`
+- `grep -c "def finalize_study" util.py`
+- `grep -c "class BestWeightsCallback" callbacks.py`
+- `grep -c "def hpo_finalize" cli.py`
+- `grep -c "_exp_fit" util.py`
+- `grep -c "def rank_reliability" pruner.py`
+- `grep -c "rank_rho_min" configs/optimize_template.yaml`
+
+This migration fixes the final-loss prediction, replaces the PFL pruning rule with a same-epoch, same-seed comparison gated by a rank check, adds a held-out test split, fresh-seed HPO finalization, per-epoch validation metrics, and an option to save the best-epoch weights. Existing runs keep their config hash. Several defaults change observable behavior; see the summary at the end.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+Copy from `$TEMPLATE_DIR/util.py`:
+- Replace `predict_final_loss(losses, max_epochs)` and add the module-level `_PFL_MIN_POINTS` and `_exp_fit(b, s, y)`. The old version (EMA smoothing, three anchors at `n//3, 2n//3, n-1`, damped linear fallback) must be removed entirely: its anchors are unequally spaced while its formula assumes equal spacing. The new fit is used for the `predicted_final_loss` column and `PFLPruner.top_pairs` only, not for pruning decisions.
+- `Trainer.__init__(..., metrics=None)`: store `self.metrics` (a `metrics.MetricRegistry` or `None`) and `self.last_val_metrics = {}`.
+- `Trainer.val_epoch`: when `self.metrics` has entries, collect `y_pred.detach().float()` and `y` per batch, compute `self.metrics.compute(torch.cat(preds), torch.cat(targets))` once, prefix keys with `val_`, and pass the dict as `metrics=` to `on_val_end` (was `{}`).
+- `Trainer.train`: pass `metrics=dict(self.last_val_metrics)` to `on_epoch_end` (was `{}`).
+- **If the user customized `val_epoch`**, port only the prediction collection, the single `compute` call, and the two `metrics=` arguments.
+- New functions `evaluate_model(model, dataset, criterion, device, batch_size, metric_names)`, `_T95`, `_t95(df)`, `summarize(values)`, `SPLITS`, `evaluate_group(project, group_name, split, device, seeds, splits)`, `fresh_seeds(n, exclude, salt)`, `finalize_study(base_config, opt_config, study, top_k, seeds, n_seeds, device, out_path)`. Place `evaluate_group` / `fresh_seeds` / `finalize_study` after `run()` (they call it).
+- `run()`:
+  - after the `CheckpointCallback` block: `use_best = tc.restore_best_weights or objective == "best"`, `best_path = f"{run_path}/best_weights.pt"`, and append `BestWeightsCallback(best_path, resume=resumed_ckpt is not None)` when `use_best`;
+  - pass `metrics=MetricRegistry(run_config.metrics) if run_config.metrics else None` to `Trainer`;
+  - in the `model.pt` save block, load `best_weights.pt` first when `use_best` and the file exists (this branch precedes the divergence fallback to `latest_model.pt`), and also save `model.pt` in that case.
+- Imports: add `BestWeightsCallback` to the `from callbacks import (...)` line and `from metrics import MetricRegistry`.
+- **User's `load_data()`:** do not replace it. Tell the user to return `(train, val, test)`. For a `random_split`-based loader, the template pattern is `test_size = int(n * test_ratio)`, `val_size = n - train_size - test_size`, `random_split(ds, [train_size, val_size, test_size], generator=...)` with a `test_ratio=0.1` default; with the same seed the train subset is unchanged and only validation shrinks. If the dataset has an official test set, return it as the third item. A loader returning `(train, val)` keeps working through `RunConfig.load_splits()` (no test split).
+
+### config.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/config.py`:
+- `TrainingConfig.restore_best_weights: bool = False`, and add `"restore_best_weights"` to `TrainingConfig.HASH_EXEMPT`.
+- `RunConfig.metrics: list[str] = field(default_factory=list)`, plus its validation in `__post_init__` (must be a list; each entry a `MetricRegistry.BUILTIN` name or contain a `.`).
+- New method `RunConfig.load_splits()` (returns `(train, val, test)`; `test = None` for a 2-tuple; other lengths raise `ValueError`).
+- `OptimizeConfig._create_sampler`: construct the sampler inside `warnings.catch_warnings()` ignoring `optuna.exceptions.ExperimentalWarning`. Add `import warnings`.
+- New methods `OptimizeConfig.trial_run_config(base_config, params, project)` and `OptimizeConfig.params_of(frozen_trial)` (`optuna.trial.FixedTrial`).
+
+### provenance.py
+
+**Action:** Modify existing file
+
+- In `compute_config_hash`, add `config_dict.pop('metrics', None)` next to the `_frozen` pop (before `_normalize_training_config`). **Required:** without it, every existing run's hash changes once `RunConfig` has the `metrics` field, and `--resume` refuses old checkpoints. `restore_best_weights` is covered by `TrainingConfig.HASH_EXEMPT`.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+- Append `BestWeightsCallback` (priority 93) from `$TEMPLATE_DIR/callbacks.py`. It writes `{"epoch", "val_loss", "model_state_dict"}` atomically on each finite `val_loss` improvement, reloads its best value on resume, and deletes a stale file on a fresh run. Keep the user's custom callbacks.
+
+### pruner.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/pruner.py` (module functions `_average_ranks` and `spearman`, and the whole `PFLPruner` class; `BasePruner` is unchanged). The decision rule changes completely:
+- `PFLPruner.__init__(n_startup_trials=10, n_warmup_epochs=5, top_k=10, target_epoch=None, rank_rho_min=0.8, min_rank_trials=5)`. The `n_warmup_epochs` default drops from 10 to 5 and is now only a hard minimum. Existing kwargs keep working.
+- State: `self._top: List[Tuple[float, float, Dict[int, List[float]]]]` holds `(final loss, predicted final loss, {seed: curve})` of the top-k completed trials, and `self._completed_curves` holds `{seed: curve}` of every completed trial with finite values (the rank-check pool). `top_pairs` becomes a read-only property returning `[(final loss, predicted final loss), ...]`. `sync_with_study` resets both lists and rebuilds them from the stored `pruner_seed_curves` user attributes.
+- `_check_and_insert` is replaced by `_record_completed(trial)` (called from `sync_with_study` and `complete_trial`): non-finite trials enter neither pool; finite ones join `_completed_curves` and, when their final loss qualifies, `_top` via `_insert_pair(final_loss, pfl, curves)`. `_compute_trial_metrics` returns the mean last loss and mean predicted final loss over reported seeds.
+- New `rank_reliability(seed, epoch)`: Spearman correlation (`spearman`, average ranks for ties) over completed trials between the seed's value after `epoch` epochs and its final value; `NaN` with fewer than `min_rank_trials` trials that ran past that epoch.
+- `_should_prune_trial`: (1) prune on a non-finite latest value; (2) no pruning before `n_startup_trials` completed trials, at or before epoch `n_warmup_epochs`, or with an empty `_top`; (3) no pruning unless `rank_reliability(seed being trained, current epoch) >= rank_rho_min`; (4) prune when the trial's mean latest value over its reported seeds is greater than every top-k trial's mean value at the same epochs of the same seeds. Nothing is extrapolated.
+- **If user code assigns `pruner.top_pairs = ...`** (tests, custom pruners), change it to record completed trials through `complete_trial` / `_record_completed`, since `top_pairs` is now read-only and the decision needs full curves. **If the user subclassed `PFLPruner`** and overrode `_check_and_insert` or relied on predicted-loss pruning, port the override onto `_record_completed` and tell the user the decision no longer uses the prediction.
+- Why: in an offline replay of three no-pruning HPO studies on real GPU runs (template SPlus + ExpHyperbolicLR MLP 40 × 50, AdamW + cosine MLP 40 × 50, FashionMNIST CNN 16 × 15; 2 seeds each), pruning on extrapolated values cut true top-3 trials (all 3 in the template study with `n_startup_trials 5 / top_k 3` and a 30% warmup) while the same-epoch rule cut none and was never worse across 7 settings × 3 studies. The epoch where the ranking settles varies by problem (Spearman at epoch 5: 0.15 / 0.85 / 0.22), so a rank check replaces a fixed warmup fraction.
+
+### metrics.py
+
+**Action:** Modify existing file
+
+- Add `AccuracyMetric` (`name = "accuracy"`) and register it in `MetricRegistry.BUILTIN`.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+Copy from `$TEMPLATE_DIR/cli.py`:
+- `train`: `ds_train, ds_val, _ = base_config.load_splits()`; the HPO objective builds the trial config with `opt_config.trial_run_config(base_config, params, project=f"{base_config.project}_Opt")`. Same two changes in `main.py`.
+- `preflight` check 4: use `load_splits()`, include `test=N` in the detail, and add the `Held-out test split` WARN when the test split is `None`.
+- `hpo_report`: the `_trial_seed_values(trial, db, objective)` helper, `seed_std` / `n_seeds` in `top_k` rows, the `notes` list (importance unavailable with the error, importance with fewer than 30 trials, best vs runner-up < 2 SE, optimistic best value), and the `seed std (n)` column + `Caveats` block in `_render_hpo_report`. The importance block must record the exception (`importance_error`) instead of silently passing: without scikit-learn, fANOVA raises `ImportError` and the old code always showed no importances. The boundary check measures the 5% margin in log space when the parameter has `log: true` and a positive lower bound (`to_axis = math.log`), linear otherwise; the linear margin flagged e.g. `min_lr = 6.7e-6` as "at the LOWER boundary" of `[1e-7, 1e-3]`. Add `import math`.
+- New `_render_eval(result, title)`, new commands `evaluate` and `hpo-finalize` (`@app.command("hpo-finalize")`); replace the body of `analyze` with the template version (calls `evaluate_group(..., split="val", seeds=[seed])`).
+- Every `--json` branch (`_render_preflight_results`, `hpo_report`, `evaluate`, `hpo_finalize`) prints with `typer.echo(json_lib.dumps(...))`, not `console.print`. Rich markup treats `[N]` in group names as a tag and strips it, and wraps long lines, which corrupts the JSON.
+- Escape group names in rich text output with `rich.markup.escape` (`from rich.markup import escape`).
+
+### analyze.py
+
+**Action:** Modify existing file (if the project still has the template's `analyze.py`)
+
+- Replace `test_model` with `predict(model, dataset, device, batch_size)` (iterates a `DataLoader`; the old code iterated the dataset directly) and evaluate with `config.load_splits()` + `evaluate_model(...)` using the config's criterion and metrics. Remove the unused `torch.nn.functional` / `beaupy` / `load_data` imports. If the user has added their own analysis below, keep it and only switch the data/evaluation lines.
+
+### recipes
+
+- `recipes/regression/data.py`: copy from `$TEMPLATE_DIR` unless the user modified it (`test_ratio=0.1`, three-way split).
+- `recipes/classification/data.py`: copy from `$TEMPLATE_DIR` unless modified (returns the FashionMNIST `train=False` set as test).
+- `recipes/*/config.yaml`: add `metrics: [mae, r2]` (regression) / `metrics: [accuracy]` (classification).
+
+### configs
+
+- `configs/run_template.yaml`: add `metrics: []` and, in `training_config`, `restore_best_weights: false`. Change the SPlus defaults `optimizer_config.lr` from `1.e-3` to `3.e-1` and `scheduler_config.upper_bound` from 250 to 400 (on the template regression task, lr 1e-3 trained to val 0.74 with R² about 0; lr 0.3 gave 0.0085 ± 0.0016 on 5 fresh seeds, R² 0.984).
+- `configs/optimize_template.yaml`: sampler `kwargs: {multivariate: true, group: true, constant_liar: true}`; PFL kwargs `n_startup_trials: 10`, `n_warmup_epochs: 5`, `top_k: 10`, `rank_rho_min: 0.8`, with `min_rank_trials: 5` and `target_epoch` commented out. Search space: `layers` `[3, 5]` → `[2, 5]`, `lr` `[1e-3, 1e-2]` → `[1e-2, 1.0]` (log; the old range pinned the best `lr` at 1e-2 with R² 0.08), and remove the `scheduler_config.upper_bound` entry: it is fixed in the run config (400). Its fANOVA importance was 0.001 and 0.000 in the two wide-`lr` studies, so it is schedule geometry, not a tuning target.
+- **User run configs:** no change required. Suggest a `metrics:` list for the task. If the user's config still has the old template SPlus defaults (`lr: 1.e-3`, `upper_bound: 250`) and the model barely trains, point them to the new defaults; do not change their values silently, since that changes the group name and results.
+- **User optimize configs:** suggest the three TPE kwargs and `rank_rho_min: 0.8`. Keep `n_warmup_epochs` small (5, or 2–3 for a 10-epoch HPO); a large warmup chosen for the old fit (e.g. 30% of epochs) is no longer needed, because the rank check decides when pruning is reliable. If the user searches `upper_bound`, suggest fixing it in the run config instead for new studies. Do not change a running study's sampler or pruner settings mid-study.
+
+### Dependencies
+
+- `requirements.txt`: add `scikit-learn` with its dependencies `scipy`, `joblib`, `threadpoolctl` (versions from `$TEMPLATE_DIR/requirements.txt`). `install_requirements.sh`: add `scikit-learn`. Optuna's fANOVA parameter importance (`hpo-report`) needs it.
+
+### Other user code
+
+- Anything that unpacks `train, val = load_data()` or `config.load_data()` (scripts, notebooks, tests) breaks once the data function returns three items. Change it to `train, val, _ = config.load_splits()` (works for 2- and 3-tuples).
+
+### Tests
+
+Copy `$TEMPLATE_DIR/tests/test_methodology.py`. Update the `load_data` unpacking in `tests/conftest.py`, `test_checkpoint.py`, `test_pruner.py`, `test_trainer.py`, `test_training_options.py` (`train, val, _ = load_data(...)` or `load_data(...)[:2]`), and copy the extended `test_config_hash_backward_compatible` from `test_training_options.py` (pops `metrics`, checks `restore_best_weights` and `metrics` keep the hash).
+
+### Behavior summary (what users will notice)
+
+- With the built-in regression data (`util.load_data`, `recipes/regression`), the validation split shrinks from 20% to 10% and the other 10% becomes the test split. The train subset is identical. `val_loss` values and HPO results are therefore not directly comparable with earlier runs, and resuming a pre-M14 run continues with the new validation split.
+- `predict_final_loss` is exact on noise-free exponential tails and unbiased on real HPO studies; the old fit overestimated the final loss early in training (+195% after 11 of 50 epochs, +61% after 20, for `e^{-0.05t} + 0.1`; up to +276% at epoch 10 on a real AdamW study). `predicted_final_loss` values change.
+- PFL pruning no longer uses the prediction: a trial is pruned only when it is worse than every top-k trial at the same epoch of the same seed, and only at epochs that pass the rank check (Spearman ≥ `rank_rho_min` over at least `min_rank_trials` completed trials). Expect no pruning early in a study and pruning that starts at a problem-dependent epoch.
+- New TPE defaults (`multivariate`, `group`, `constant_liar`) and pruner defaults (`n_warmup_epochs: 5`, `rank_rho_min: 0.8`) change which trials a new study proposes and prunes.
+- The template SPlus defaults change (`lr` 1e-3 → 0.3, `upper_bound` 250 → 400): the unmodified `run_template.yaml` now fits the regression data (val about 0.0085 instead of 0.74) and gets a new group name. The template search space changes to `lr` `[1e-2, 1.0]` and `layers` `[2, 5]`; `upper_bound` is no longer searched (fixed at 400 in the run config).
+- `hpo-report` boundary warnings for `log: true` parameters use a log-space 5% margin, so values that are far from a bound on a log scale (e.g. `min_lr = 6.7e-6` in `[1e-7, 1e-3]`) are no longer flagged.
+- `hpo-report` shows parameter importances once scikit-learn is installed, and a caveat with the error when it cannot compute them.
+- `metrics:` adds `val_<name>` columns to `metrics.csv` and W&B.
+- With `restore_best_weights: true` or `objective: best`, `model.pt` is the lowest-`val_loss` epoch (previously always the last epoch) and each seed directory gains `best_weights.pt`.
+- `cli analyze` reports the config's criterion and metrics with per-sample weighting (previously MSE averaged over batches), so its number now matches `val_loss`.
+- New commands: `evaluate` (per-seed + mean ± std + 95% CI on a split, default test) and `hpo-finalize` (fresh-seed re-training of the top-k trials into `<project>_Final`, selection on val, test report). `hpo-report` shows seed std and caveats. `preflight` WARNs when there is no test split.
+- `--json` output is valid JSON for group names containing `[N]`.
 - Existing runs keep their config hash and group name.
 
 ---

@@ -71,6 +71,7 @@ All fields are required unless a default is shown.
 | `monitor` | `str` | `"val_loss"` | Metric to track for best-model selection |
 | `wandb` | `bool` | `True` | W&B logging on/off (terminal TUI logging is always on) |
 | `training_config` | `TrainingConfig` | plain fp32 loop | Training-loop options (see below) |
+| `metrics` | `list[str]` | `[]` | Extra validation metrics, logged every epoch as `val_<name>`: built-ins `mse`, `mae`, `r2`, `accuracy`, or a `module.Class` path to a `metrics.Metric` subclass. Unknown names are rejected at load time. Logging only; excluded from the config hash |
 
 **`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`; relative to `|best|`).
 
@@ -89,8 +90,9 @@ All fields are required unless a default is shown.
 | `pin_memory` | `null` | `null` = pin when `device` is CUDA |
 | `deterministic` | `false` | `torch.use_deterministic_algorithms(True, warn_only=True)` |
 | `fast_tensor_loader` | `true` | For `TensorDataset`s (and `Subset`s of them) with `num_workers: 0`, gather each batch with one index op instead of per-sample Python. It produces the same batches and the same RNG consumption as `DataLoader` |
+| `restore_best_weights` | `false` | Write `model.pt` from the lowest-`val_loss` epoch instead of the last one. `BestWeightsCallback` keeps those weights in `best_weights.pt` during training (atomic writes, kept across `--resume`). Implied by HPO `objective: best`, so the saved model matches the reported value. Takes precedence over the divergence fallback to `latest_model.pt` |
 
-**Resume compatibility.** The speed-only fields (`compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`) are excluded from the config hash. When the remaining fields are at their defaults, the whole section is excluded. Configs written before `training_config` existed therefore keep their hash and remain resumable. Non-default optimization-relevant fields are also appended to the group name (e.g. `_gc_1.0000e+00_amp_bf16`), so such a run is not mistaken for an already-completed one.
+**Resume compatibility.** The fields that do not change the optimization trajectory (`compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`, `restore_best_weights`) are excluded from the config hash, and so is the top-level `metrics` list. When the remaining fields are at their defaults, the whole section is excluded. Configs written before `training_config` or `metrics` existed therefore keep their hash and remain resumable. Non-default optimization-relevant fields are also appended to the group name (e.g. `_gc_1.0000e+00_amp_bf16`), so such a run is not mistaken for an already-completed one.
 
 ### Frozen configs and `with_overrides()`
 
@@ -109,7 +111,11 @@ hpo_config = base_config.with_overrides(
 
 ## The `data` Field — Pluggable Data Loading
 
-The `data` field specifies a `module.function` path that `RunConfig.load_data()` will resolve and call via `importlib`. The function must return `(train_dataset, val_dataset)`.
+The `data` field specifies a `module.function` path that `RunConfig.load_data()` will resolve and call via `importlib`. The function returns `(train_dataset, val_dataset, test_dataset)`, or `(train_dataset, val_dataset)` when there is no held-out test set.
+
+`RunConfig.load_splits()` wraps it and always returns three items: `(train, val, test)`, with `test = None` for a two-item return (any other length raises `ValueError`). Training, early stopping, checkpoints, pruning, and HPO only see train and val. The test split is reserved for the final, one-time evaluation of an already-selected model (`cli evaluate --split test`, `cli hpo-finalize`), because the validation loss has been used to make decisions and is therefore an optimistic estimate.
+
+The built-in `util.load_data` and `recipes.regression.data.load_data` take `split_ratio=0.8` and `test_ratio=0.1`, so the split is 80/10/10. The train subset is the same as in the former 80/20 two-way split (same `seed`), and the validation set shrinks from 20% to 10%. `recipes.classification.data.load_data` keeps its 80/20 train/val split of the FashionMNIST training set and returns the official FashionMNIST test set as the test split.
 
 Before this field existed, switching datasets required editing `cli.py` or `util.py` directly. Now it is a single YAML line:
 
@@ -153,16 +159,21 @@ objective: final        # 'final' (last epoch) or 'best' (lowest val_loss per se
 
 sampler:
   name: optuna.samplers.TPESampler
-  # kwargs:               # optional; forwarded to sampler constructor
-  #   n_startup_trials: 10
+  kwargs:                 # forwarded to the sampler constructor
+    multivariate: true    # model parameter interactions (e.g. lr x scheduler)
+    group: true           # needed with multivariate for conditional spaces
+    constant_liar: true   # parallel workers: avoid proposing the same point
+    # n_startup_trials: 10
 
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10
-    n_warmup_epochs: 10
-    top_k: 10
-    # target_epoch: 50   # default: run config epochs
+    n_warmup_epochs: 5    # hard minimum; the rank check decides when pruning is reliable
+    top_k: 10             # prune only trials worse than all top-k at the same epoch/seed
+    rank_rho_min: 0.8     # Spearman(value at this epoch, final value) over completed trials
+    # min_rank_trials: 5  # completed trials needed for the rank check
+    # target_epoch: 50    # reported predicted final loss horizon (default: run config epochs)
 
 search_space:
   net_config:
@@ -171,20 +182,16 @@ search_space:
       choices: [32, 64, 128]
     layers:
       type: int
-      min: 3
+      min: 2
       max: 5
   optimizer_config:
     lr:
       type: float
-      min: 1.e-3
-      max: 1.e-2
+      min: 1.e-2
+      max: 1.e+0
       log: true        # log-uniform sampling — essential for learning rates
   scheduler_config:
-    upper_bound:
-      type: int
-      min: 300
-      max: 400
-      step: 50
+    # upper_bound is not searched: the run config fixes it (400)
     min_lr:
       type: float
       min: 1.e-7
@@ -192,11 +199,13 @@ search_space:
       log: true
 ```
 
-**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients.
+**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients. The template ranges come from HPO studies on the template's regression task: with the earlier `lr` range `[1e-3, 1e-2]` the best trial sat at the upper edge with R² 0.08 (see [Chapter 4](04_hpo.html#splus-wide-lr-range-is-correct)). `upper_bound` is schedule geometry and is fixed in the run config (`upper_bound: 400` in `run_template.yaml`), not searched: in the two studies with wide `lr` ranges its fANOVA importance was 0.001 and 0.000 (versus 0.73 and 0.74 for `lr`). The matching `run_template.yaml` defaults are `lr: 0.3` and `upper_bound: 400`.
 
-**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
+**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. The template enables `multivariate` and `group` (joint modelling of interacting parameters such as `lr` and `min_lr`, including conditional spaces) and `constant_liar` (several workers sharing one storage do not propose the same point while trials are running); Optuna's `ExperimentalWarning` for these flags is suppressed. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
 
-**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish with a finite loss feed the pruner's top-k statistics (`complete_trial`); pruned, failed, or diverged (objective `inf`) trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
+**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes a running trial when its latest value, averaged over the seeds it has reported, is worse than that of every top-k trial at the same epochs of the same seeds, and only at epochs that pass a rank check: over the completed trials, the Spearman correlation between the value at that epoch and the final value must be at least `rank_rho_min` (see [Chapter 4](04_hpo.html#pfl-pruner)). Only trials whose seeds all finish with a finite loss feed the pruner's state (`complete_trial`); pruned, failed, or diverged (objective `inf`) trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
+
+**Trial configs:** `OptimizeConfig.trial_run_config(base_config, params, project)` deep-merges a `suggest_params` dict into the base `RunConfig` (the HPO objective in `cli.py` and `main.py` uses it with `project=f"{base.project}_Opt"`). `OptimizeConfig.params_of(frozen_trial)` rebuilds that dict for a finished trial through `optuna.trial.FixedTrial`, which is how `hpo-finalize` re-creates the top trials.
 
 ---
 
@@ -230,21 +239,23 @@ This convention makes it immediately clear which phase of the workflow each file
 
 ## Config Lifecycle
 
-A complete experiment follows three config states:
+A complete experiment follows these config states:
 
 ```
-run.yaml  ──────►  HPO (opt.yaml)  ──────►  best.yaml
-(base)              (search space)            (final run)
+run.yaml  ──────►  HPO (opt.yaml)  ──────►  hpo-finalize  ──────►  best.yaml
+(base)              (search space)           (fresh seeds)           (final run)
 ```
 
 **`run.yaml` (HPO base):** Sets fixed hyperparameters and HPO-trial settings. Use `epochs: 10` and `seeds: [42]` here — HPO trials should be short and use a single seed to keep compute manageable.
 
 **`opt.yaml` (search space):** Defines what Optuna will vary. Points back to `run.yaml` as the base; trial overrides are merged via `with_overrides()`.
 
+**`hpo-finalize`:** Re-trains the top-k trials of the study with `run.yaml` + each trial's parameters on fresh seeds, selects one on the fresh-seed validation loss, and reports its test loss. No new config file is written; the report lives in `runs/<project>_Final/finalize_<study>.json`.
+
 **`best.yaml` (final run):** Generated after HPO completes. It is `run.yaml` with:
 - `epochs` set to the full training budget (e.g., 200)
 - `scheduler_config.total_steps` (or `T_max`) updated to match new `epochs`
 - `seeds` expanded to the full multi-seed list (e.g., `[89, 231, 928, 814, 269]`)
-- `optimizer_config.lr`, `net_config.layers`, and any other searched params set to the best trial's values
+- `optimizer_config.lr`, `net_config.layers`, and any other searched params set to the selected trial's values
 
-The result is a single file that fully describes a reproducible, optimized experiment — no code changes required.
+The result is a single file that fully describes a reproducible, optimized experiment — no code changes required. After training it, report `python -m cli evaluate --split test` for its group.

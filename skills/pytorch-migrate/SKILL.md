@@ -5,7 +5,7 @@ description: >
   Use this skill when the user says: "update template", "migrate", "upgrade",
   "apply latest changes", "sync with template", "update pytorch_template",
   or when the user's project is missing new features (preflight, hpo-report,
-  data field, diagnostic callbacks).
+  data field, diagnostic callbacks, test split, evaluate, hpo-finalize).
 allowed-tools: Bash, Write, Read, Glob, Grep, Edit
 ---
 
@@ -74,6 +74,10 @@ Run these checks **in order** — the first missing feature determines the start
 | `callbacks.py` has `step_offset` | `step_offset` literal in `PrunerCallback` | v12 (pre-pruner-persistence) |
 | `config.py` has `TrainingConfig` | `class TrainingConfig` exists | v13 (pre-training-options) |
 | `util.py` has `FastTensorLoader` | `class FastTensorLoader` exists | v13 (pre-training-options) |
+| `config.py` has `load_splits` | `def load_splits` exists | v14 (pre-evaluation-methodology) |
+| `util.py` has `finalize_study` | `def finalize_study` exists | v14 (pre-evaluation-methodology) |
+| `callbacks.py` has `BestWeightsCallback` | `class BestWeightsCallback` exists | v14 (pre-evaluation-methodology) |
+| `pruner.py` has `rank_reliability` | `def rank_reliability` exists | v14 (pre-evaluation-methodology) |
 | All checks pass | — | Current (up to date) |
 
 ```bash
@@ -102,6 +106,10 @@ grep -c "def sync_with_study" pruner.py 2>/dev/null || echo "0"
 grep -c "step_offset" callbacks.py 2>/dev/null || echo "0"
 grep -c "class TrainingConfig" config.py 2>/dev/null || echo "0"
 grep -c "class FastTensorLoader" util.py 2>/dev/null || echo "0"
+grep -c "def load_splits" config.py 2>/dev/null || echo "0"
+grep -c "def finalize_study" util.py 2>/dev/null || echo "0"
+grep -c "class BestWeightsCallback" callbacks.py 2>/dev/null || echo "0"
+grep -c "def rank_reliability" pruner.py 2>/dev/null || echo "0"
 ```
 
 ---
@@ -128,7 +136,8 @@ Read `references/migrations.md` for the structural migration guide. Each migrati
 | M10: Resume from `latest_model.pt` | v10→v11 | `LatestModelCallback` now writes a full training-state checkpoint; `Trainer.train` accepts `start_epoch`; `run()` honors `resume=True`; `--resume` CLI flag |
 | M11: Training Correctness Fixes | v11→v12 | Numeric checkpoint cleanup, CSV history kept on resume, pruned trials excluded from PFL stats, sign-safe early stopping, real exceptions re-raised (`catch=(RuntimeError,)` in HPO), NaN/Inf guard before `backward`, non-finite epochs never checkpointed, sampler seed forwarded + `monitor`/`metric` validation, atomic checkpoint writes |
 | M12: HPO Pruner Persistence + Optuna Reporting + Objective | v12→v13 | PFL state rebuilt from study storage (`sync_with_study`), `trial.report` every epoch (step = seed_idx·epochs + epoch), native `optuna.pruners.*` support, `target_epoch` defaults to `epochs`, `predict_final_loss` at t = epochs−1, `objective: final|best`, `total_steps` vs `epochs` warning |
-| M13: Training Options + Fast Data Path | v13→current | `TrainingConfig` (grad clipping, accumulation, bf16/fp16 AMP + checkpointed GradScaler, no-decay groups, compile, workers/pinning, deterministic), hash-compatible; device-side grad norms (1 sync/epoch); `FastTensorLoader` + `build_dataloaders` |
+| M13: Training Options + Fast Data Path | v13→v14 | `TrainingConfig` (grad clipping, accumulation, bf16/fp16 AMP + checkpointed GradScaler, no-decay groups, compile, workers/pinning, deterministic), hash-compatible; device-side grad norms (1 sync/epoch); `FastTensorLoader` + `build_dataloaders` |
+| M14: Evaluation Methodology | v14→current | Least-squares tail fit in `predict_final_loss` (reporting only); new `PFLPruner` rule: same-epoch, same-seed comparison with the top-k, gated by a Spearman rank check (`rank_rho_min`, `min_rank_trials`, `rank_reliability`, `pruner.spearman`); `(train, val, test)` splits + `RunConfig.load_splits()`; `evaluate` / `hpo-finalize` CLI (`evaluate_model`, `summarize`, `evaluate_group`, `finalize_study`); `restore_best_weights` + `BestWeightsCallback`; `metrics:` field logged as `val_<name>` (+ `accuracy`); TPE multivariate/group/constant_liar, PFL `n_warmup_epochs: 5`, `rank_rho_min: 0.8`; template SPlus `lr: 0.3`, fixed `upper_bound: 400` (no longer searched), `lr` search `[1e-2, 1.0]`; scikit-learn dependency; `hpo-report` seed std + caveats + log-space boundary margin; `--json` via `typer.echo` |
 
 ---
 
@@ -155,6 +164,15 @@ data: util.load_data  # Default — change to your project's data loader
 1. Keep `data: util.load_data` (works as-is)
 2. Move their data loader to a dedicated module and use that path
 
+### Return a test split (M14+)
+
+If the project's data function returns `(train, val)`, tell the user to return `(train, val, test)`. Do not rewrite their loader yourself unless asked; show the template pattern from `$TEMPLATE_DIR/util.py` (`test_ratio=0.1`, `random_split` into three parts with the same generator, which leaves the train subset unchanged). `preflight` WARNs until a test split exists.
+
+### Optional fields (M14+)
+
+- Run configs: `metrics: [mae, r2]` (regression) or `[accuracy]` (classification); `training_config.restore_best_weights: true` if the user wants `model.pt` from the best epoch. Both keep the config hash.
+- Optimize configs: TPE `kwargs: {multivariate: true, group: true, constant_liar: true}` and PFL `rank_rho_min: 0.8` with a small `n_warmup_epochs` (5, or 2–3 for 10-epoch HPO; no longer about 30% of `epochs`), for new studies only.
+
 ### Verify config compatibility
 
 After migration, run:
@@ -174,6 +192,9 @@ pip show typer rich beaupy 2>/dev/null || echo "Need: uv pip install typer rich 
 
 # Required since v1 (template inception)
 pip show pytorch-optimizer pytorch-scheduler 2>/dev/null || echo "Need: uv pip install pytorch-optimizer pytorch-scheduler"
+
+# Required since v14 (Optuna fANOVA importance in hpo-report)
+pip show scikit-learn 2>/dev/null || echo "Need: uv pip install scikit-learn"
 ```
 
 ---
@@ -195,7 +216,8 @@ python -m cli doctor
 
 ## Important Notes
 
-- **Never overwrite user's custom `load_data()`** in util.py. The data decoupling migration adds the `data` field to RunConfig but preserves the existing function.
+- **Never overwrite user's custom `load_data()`** in util.py. The data decoupling migration adds the `data` field to RunConfig but preserves the existing function. M14 only asks the user to add a test split to it.
+- **Fix 2-tuple unpacking after M14.** Code that does `train, val = load_data()` or `config.load_data()` breaks once the loader returns three items; switch it to `train, val, _ = config.load_splits()`.
 - **Never overwrite user's custom callbacks.** Add new callbacks alongside existing ones.
 - **Preserve user's custom model code.** Migrations only touch template infrastructure files.
 - **Back up first.** Recommend `git stash` or `git commit` before migrating.

@@ -101,7 +101,7 @@ from util import load_data
 
 
 def _loaders():
-    tr, va = load_data(n=100)
+    tr, va, _ = load_data(n=100)
     return DataLoader(tr, batch_size=32), DataLoader(va, batch_size=32)
 
 

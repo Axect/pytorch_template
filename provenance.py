@@ -95,8 +95,10 @@ def _normalize_training_config(config_dict: dict) -> None:
 def compute_config_hash(config) -> str:
     """Compute SHA-256 hash of canonicalized config for deduplication."""
     config_dict = asdict(config) if hasattr(config, '__dataclass_fields__') else dict(config)
-    # Remove non-deterministic fields
+    # Remove non-deterministic fields and logging-only fields (validation
+    # metrics do not change training, and older configs lack the key).
     config_dict.pop('_frozen', None)
+    config_dict.pop('metrics', None)
     _normalize_training_config(config_dict)
     canonical = json.dumps(config_dict, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()

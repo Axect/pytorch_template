@@ -7,16 +7,21 @@ objective: final  # 'final' (last-epoch val_loss) or 'best' (lowest val_loss per
 
 sampler:
   name: optuna.samplers.TPESampler
-  #kwargs:
-  #  n_startup_trials: 10
+  kwargs:
+    multivariate: true   # model parameter interactions (e.g. lr x scheduler)
+    group: true          # needed with multivariate for conditional spaces
+    constant_liar: true  # parallel workers: avoid proposing the same point
+    # n_startup_trials: 10
 
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10
-    n_warmup_epochs: 10
-    top_k: 10
-    # target_epoch: 50  # default: run config `epochs` (set automatically)
+    n_warmup_epochs: 5    # hard minimum; the rank check decides when pruning is reliable
+    top_k: 10             # prune only trials worse than all top-k at the same epoch/seed
+    rank_rho_min: 0.8     # Spearman(value at this epoch, final value) over completed trials
+    # min_rank_trials: 5  # completed trials needed for the rank check
+    # target_epoch: 50    # reported predicted final loss horizon (default: run config `epochs`)
 
 search_space:
   net_config:
@@ -25,20 +30,17 @@ search_space:
       choices: [32, 64, 128]
     layers:
       type: int
-      min: 3
+      min: 2
       max: 5
   optimizer_config:
     lr:
       type: float
-      min: 1.e-3
-      max: 1.e-2
+      min: 1.e-2   # SPlus: best trials at lr 0.25-0.7; within 1e-3..1e-2 the best reached only R2 0.08
+      max: 1.e+0
       log: true
   scheduler_config:
-    upper_bound:
-      type: int
-      min: 300
-      max: 400
-      step: 50
+    # upper_bound is not searched: fANOVA importance 0.00 in both studies with
+    # wider lr ranges; the run config fixes it (400).
     min_lr:
       type: float
       min: 1.e-7

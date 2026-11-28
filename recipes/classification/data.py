@@ -9,14 +9,16 @@ from torch.utils.data import random_split
 
 
 def load_data(split_ratio=0.8, seed=42):
-    """Load FashionMNIST and split into train/val datasets.
+    """Load FashionMNIST as (train, val, test) datasets.
 
     Args:
-        split_ratio: Fraction of training data used for training (rest is validation).
+        split_ratio: Fraction of the FashionMNIST training set used for
+            training (the rest is validation).
         seed: Random seed for reproducibility.
 
     Returns:
-        (train_dataset, val_dataset) as random subsets of the FashionMNIST training set.
+        (train_dataset, val_dataset, test_dataset): random subsets of the
+        FashionMNIST training set, plus the official FashionMNIST test set.
 
     Raises:
         ImportError: If torchvision is not installed.
@@ -49,4 +51,11 @@ def load_data(split_ratio=0.8, seed=42):
         full_dataset, [train_size, val_size], generator=generator
     )
 
-    return train_dataset, val_dataset
+    test_dataset = datasets.FashionMNIST(
+        root="./data",
+        train=False,
+        download=True,
+        transform=transform,
+    )
+
+    return train_dataset, val_dataset, test_dataset

@@ -11,16 +11,18 @@ from torch.utils.data import TensorDataset, random_split
 from math import pi
 
 
-def load_data(n=10000, split_ratio=0.8, seed=42):
+def load_data(n=10000, split_ratio=0.8, seed=42, test_ratio=0.1):
     """Generate synthetic sine wave regression data.
 
     Args:
         n: Number of data points.
         split_ratio: Fraction of data used for training.
         seed: Random seed for reproducibility.
+        test_ratio: Fraction held out as the test set (final evaluation only).
 
     Returns:
-        (train_dataset, val_dataset) as TensorDataset subsets.
+        (train_dataset, val_dataset, test_dataset) as TensorDataset subsets.
+        The train subset matches the former two-way split.
     """
     torch.manual_seed(seed)
 
@@ -42,11 +44,12 @@ def load_data(n=10000, split_ratio=0.8, seed=42):
     full_dataset = TensorDataset(x, y)
 
     train_size = int(n * split_ratio)
-    val_size = n - train_size
+    test_size = int(n * test_ratio)
+    val_size = n - train_size - test_size
 
     generator = torch.Generator().manual_seed(seed)
-    train_dataset, val_dataset = random_split(
-        full_dataset, [train_size, val_size], generator=generator
+    train_dataset, val_dataset, test_dataset = random_split(
+        full_dataset, [train_size, val_size, test_size], generator=generator
     )
 
-    return train_dataset, val_dataset
+    return train_dataset, val_dataset, test_dataset

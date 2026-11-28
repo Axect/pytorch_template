@@ -30,7 +30,7 @@ def _build_trainer_components():
     scheduler = config.create_scheduler(optimizer)
     criterion = config.create_criterion()
 
-    train_ds, val_ds = load_data(n=100)
+    train_ds, val_ds, _ = load_data(n=100)
     dl_train = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True)
     dl_val = DataLoader(val_ds, batch_size=config.batch_size)
 
@@ -165,7 +165,7 @@ def test_trainer_no_op_when_start_epoch_at_or_past_end():
 # ---------------------------------------------------------------------------
 
 def _tiny_loaders():
-    train_ds, val_ds = load_data(n=100)
+    train_ds, val_ds, _ = load_data(n=100)
     return DataLoader(train_ds, batch_size=32), DataLoader(val_ds, batch_size=32)
 
 

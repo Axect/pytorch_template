@@ -30,7 +30,9 @@
 | "Which logging do I use?" | Choose `wandb` or `tui` per config — CSV always saved |
 | Can't see training progress without W&B | Rust TUI monitor renders loss curves in real-time from CSV |
 | Manual hyperparameter tuning | Optuna + PFL pruner prunes unpromising trials early |
-| HPO is a black box after it finishes | `hpo-report` shows parameter importance and boundary warnings |
+| HPO is a black box after it finishes | `hpo-report` shows parameter importance, boundary warnings, per-trial seed spread, and caveats |
+| The best HPO value is optimistic (winner's curse) | `hpo-finalize` re-trains the top trials on fresh seeds, selects on val, reports test ± 95% CI |
+| Validation loss reused for selection and reporting | Three-way `(train, val, test)` split; `evaluate --split test` for the final number |
 | Silent overfitting or exploding gradients | Auto-detected by callbacks, logged to W&B/TUI/CSV |
 | "It worked on my machine" | Full provenance: Python / PyTorch / CUDA / GPU / git hash |
 
@@ -44,16 +46,18 @@ git clone https://github.com/Axect/pytorch_template.git && cd pytorch_template
 # Install (uv recommended)
 uv venv && source .venv/bin/activate
 uv pip install -U torch wandb rich beaupy numpy optuna matplotlib \
-  scienceplots typer tqdm pyyaml pytorch-optimizer pytorch-scheduler
+  scienceplots typer tqdm pyyaml pytorch-optimizer pytorch-scheduler \
+  scikit-learn   # scikit-learn: Optuna's fANOVA parameter importance (hpo-report)
 
 # Check your environment
 python -m cli doctor
 
-# Validate → Preview → Train → Analyze
+# Validate → Preview → Train → Analyze → Evaluate on the held-out test split
 python -m cli preflight configs/run_template.yaml
 python -m cli preview configs/run_template.yaml
 python -m cli train configs/run_template.yaml --device cuda:0
 python -m cli analyze
+python -m cli evaluate --split test
 ```
 
 ---
@@ -71,6 +75,7 @@ optimizer: pytorch_optimizer.SPlus
 scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 criterion: torch.nn.MSELoss
 data: recipes.regression.data.load_data                # plug in any load_data() here
+metrics: [mae, r2]                                     # extra val metrics, logged as val_mae, val_r2
 seeds: [89, 231, 928, 814, 269]                        # multi-seed reproducibility
 epochs: 150
 batch_size: 256
@@ -121,6 +126,7 @@ The training loop emits events; behaviors are independent, priority-ordered call
 | `CSVLoggingCallback` | 81 | Write `metrics.csv` every epoch (always active) |
 | `PrunerCallback` | 85 | Report to Optuna pruner |
 | `EarlyStoppingCallback` | 90 | Patience-based stopping |
+| `BestWeightsCallback` | 93 | Keep the lowest-`val_loss` weights in `best_weights.pt` (when `restore_best_weights` or HPO `objective: best`) |
 | `CheckpointCallback` | 95 | Periodic + best-model checkpoints |
 | `LatestModelCallback` | 96 | Save full-state `latest_model.pt` every epoch (always active, enables `--resume`) |
 
@@ -142,10 +148,13 @@ The `LossPredictionCallback` fits a **shifted exponential decay** model to the v
 L(t) = a · exp(-b · t) + c
 ```
 
-The predicted final loss is `c` (the asymptotic floor). The fitting uses EMA-smoothed data with a 3-point anchor method, which:
-- Works with **positive and negative** losses
-- Handles plateau, oscillation, and non-convergent patterns
+and evaluates it at the last epoch of the run (`t = epochs - 1`), logged as `predicted_final_loss`. The fit is a least-squares fit to the **raw tail** of the curve (the last `max(10, ceil(2n/3))` of the `n` epochs so far), which:
+- Solves `(a, c)` in closed form for each rate `b` and searches `b` on a log grid in `[1/epochs, 2]` with golden-section refinement
+- Recovers a noise-free exponential tail exactly (the earlier EMA + 3-anchor fit overestimated the final loss early in training)
+- Works with **positive and negative** losses, and with increasing (overfitting) curves
 - Returns raw loss values (same units as input)
+
+The prediction is for reporting only. On real HPO studies it was an unbiased estimate of the final loss, but pruning on extrapolated values still cut true top trials, so the pruner compares same-epoch values instead (below).
 
 ---
 
@@ -220,7 +229,7 @@ Catches problems in seconds — not after hours of GPU time:
 │ Import paths & device   │  PASS  │                                  │
 │ Semantic validation     │  PASS  │                                  │
 │ Object instantiation    │  PASS  │                                  │
-│ Data loading            │  PASS  │ train=8000, val=2000             │
+│ Data loading            │  PASS  │ train=8000, val=1000, test=1000  │
 │ Forward pass            │  PASS  │ output=(256, 1), loss=0.512341   │
 │ Shape check             │  PASS  │                                  │
 │ Gradient check          │  PASS  │ grad norm=0.034821               │
@@ -231,7 +240,7 @@ Catches problems in seconds — not after hours of GPU time:
 All pre-flight checks passed.
 ```
 
-Use `--json` for machine-readable output (used by AI agent skills for automated parsing).
+Use `--json` for machine-readable output (used by AI agent skills for automated parsing). If the data function returns only `(train, val)`, preflight WARNs that there is no held-out test split.
 
 ---
 
@@ -243,9 +252,12 @@ python -m cli train configs/my_run.yaml --optimize-config configs/my_opt.yaml
 
 # Analyze results
 python -m cli hpo-report --opt-config configs/my_opt.yaml
+
+# Re-train the top 3 trials on 5 fresh seeds; select on val, report test
+python -m cli hpo-finalize configs/my_run.yaml configs/my_opt.yaml --top-k 3 --n-seeds 5
 ```
 
-The custom **PFL (Predicted Final Loss) pruner** fits shifted exponential decay to early loss history and prunes trials before they waste GPU time.
+The **PFL pruner** (`pruner.PFLPruner`) prunes a trial only when it is worse, at the same epoch of the same seed, than every one of the top-k completed trials, and only at epochs that pass a **rank check**: over the completed trials, the Spearman correlation between the value at that epoch and the final value must be at least `rank_rho_min` (default 0.8). How early the ranking settles varies by problem (at epoch 5 the correlation was 0.15, 0.85 and 0.22 on three real HPO studies), so the rank check replaces a fixed warmup fraction; `n_warmup_epochs` is only a hard minimum. In offline replays of those studies, pruning on the predicted final loss cut all 3 true top-3 trials in one setting, while the same-epoch rule cut none and was never worse across 7 settings. The default TPE sampler runs with `multivariate`, `group`, and `constant_liar` enabled.
 
 ```
 Study: my_study (MyProject_Opt.db)
@@ -263,10 +275,12 @@ Best Trial #23
 └─────────────────────────┴──────────────────────────────────────┘
 
 Boundary Warnings:
-  optimizer_config_lr=0.231 at UPPER boundary [1e-3, 1e+0]
+  optimizer_config_lr=0.912 at UPPER boundary [1e-3, 1e+0]
 ```
 
-A boundary warning means the optimizer would benefit from a wider search range.
+A boundary warning means the optimizer would benefit from a wider search range; for `log: true` parameters the 5% margin is measured in log space. The top-k table also lists each trial's seed standard deviation, and a **Caveats** list flags importances that could not be computed (with the error, e.g. scikit-learn missing; previously they were silently empty), unstable importances (fewer than 30 completed trials), and a best-vs-runner-up gap under 2 standard errors.
+
+The study's best value is the minimum over many noisy trials on the same seeds and validation split, so it is optimistic. `hpo-finalize` re-trains the top-k completed trials with seeds the study never used (project `<project>_Final`), ranks them by fresh-seed validation loss, and reports each candidate's test loss with a 95% confidence interval and its `optimism` (fresh val mean − HPO value). The report is written to `runs/<project>_Final/finalize_<study>.json`.
 
 ---
 
@@ -282,8 +296,10 @@ Agent: Creates configs/SolarFlux_v0.3/fluxnet_run.yaml
        Runs preflight to catch any config issues
        Launches HPO with SPlus + ExpHyperbolicLR defaults
        Runs hpo-report to analyze results
-       Extracts best params → fluxnet_best.yaml
+       Runs hpo-finalize to re-check the top trials on fresh seeds
+       Extracts the selected params → fluxnet_best.yaml
        Launches final multi-seed training
+       Reports the held-out test loss with evaluate
 ```
 
 The skill encodes domain knowledge: correct lr ranges for SPlus (1e-3 to 1e+0), why `total_steps` must not be synced to HPO `epochs` for hyperbolic schedulers, and how to interpret boundary warnings.
@@ -352,13 +368,15 @@ criterion_config:
 <details>
 <summary><strong>Custom Data</strong></summary>
 
-Create a module with a `load_data()` function that returns `(train_dataset, val_dataset)`:
+Create a module with a `load_data()` function that returns `(train_dataset, val_dataset, test_dataset)`:
 
 ```python
 # recipes/myproject/data.py
 def load_data():
-    return train_dataset, val_dataset
+    return train_dataset, val_dataset, test_dataset
 ```
+
+The validation split drives early stopping, checkpoints, pruning, and HPO selection. The test split is used only by `evaluate` and `hpo-finalize`. A function returning `(train_dataset, val_dataset)` still works, but then there is no unbiased final estimate.
 
 ```yaml
 data: recipes.myproject.data.load_data
@@ -370,6 +388,12 @@ See [`recipes/regression/`](recipes/regression/) and [`recipes/classification/`]
 
 <details>
 <summary><strong>Custom Metrics</strong></summary>
+
+```yaml
+metrics: [mse, mae, r2, my_module.MyMetric]   # built-ins: mse, mae, r2, accuracy
+```
+
+Each metric is computed once per epoch on the whole validation set and logged as `val_<name>` in `metrics.csv` and W&B. `evaluate` and `analyze` report the same metrics. The registry can also be used directly:
 
 ```python
 from metrics import MetricRegistry
@@ -385,14 +409,14 @@ results = registry.compute(y_pred, y_true)
 
 ```
 pytorch_template/
-├── cli.py              # CLI: train, preflight, validate, preview, doctor, analyze, hpo-report, monitor
+├── cli.py              # CLI: train, preflight, validate, preview, doctor, analyze, evaluate, hpo-report, hpo-finalize, monitor
 ├── config.py           # RunConfig (frozen, 3-tier validation) + OptimizeConfig
-├── util.py             # Trainer, run(), predict_final_loss()
-├── callbacks.py        # 12 built-in callbacks + CallbackRunner
+├── util.py             # Trainer, run(), predict_final_loss(), evaluate_group(), finalize_study()
+├── callbacks.py        # 13 built-in callbacks + CallbackRunner
 ├── checkpoint.py       # CheckpointManager + SeedManifest
 ├── provenance.py       # Environment capture + config hashing
 ├── pruner.py           # PFL pruner for Optuna
-├── metrics.py          # Metric registry (MSE, MAE, R2)
+├── metrics.py          # Metric registry (MSE, MAE, R2, accuracy)
 ├── model.py            # Built-in MLP
 ├── configs/            # YAML config templates
 ├── recipes/            # Example recipes (regression, classification)
@@ -406,8 +430,9 @@ pytorch_template/
 
 ```
 runs/{project}/{group}/{seed}/
-├── model.pt                  # Final model state_dict (last epoch)
+├── model.pt                  # Final model state_dict (last epoch; lowest-val_loss epoch with restore_best_weights or objective: best)
 ├── latest_model.pt           # Full-state checkpoint, refreshed every epoch (always-on; resume entry point)
+├── best_weights.pt           # Lowest-val_loss weights (only with restore_best_weights or objective: best)
 ├── metrics.csv               # Real-time CSV log (all metrics)
 ├── env_snapshot.yaml         # Environment metadata
 ├── run_metadata.yaml         # Training metadata
@@ -426,8 +451,10 @@ runs/{project}/{group}/{seed}/
 | `validate <config>` | Structural + runtime config validation |
 | `preview <config>` | Show model architecture and param count |
 | `doctor` | Check Python, PyTorch, CUDA, wandb, packages |
-| `hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO analysis: param importance, boundary warnings |
-| `analyze [--project P] [--group G] [--seed S]` | Evaluate a trained model |
+| `hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO analysis: param importance, boundary warnings, per-trial seed std, caveats |
+| `hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--device DEV] [--json]` | Re-train the top-k HPO trials on fresh seeds; select on val, report test ± 95% CI |
+| `evaluate [--project P] [--group G] [--split train\|val\|test] [--device DEV] [--json]` | Evaluate every seed of a group on a split (default `test`): loss + metrics, mean ± std, 95% CI |
+| `analyze [--project P] [--group G] [--seed S]` | Validation loss + metrics of one trained seed (config's criterion) |
 | `monitor [PATH] [--interval MS] [--list]` | Launch real-time TUI monitor (or list available runs) |
 | `update-skills [--agent AGENT] [--copy] [--uninstall]` | Install/update agent skills for Claude, Codex, or Forge |
 

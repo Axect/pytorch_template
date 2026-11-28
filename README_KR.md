@@ -26,8 +26,11 @@ python -m cli train configs/my_run.yaml --optimize-config configs/my_opt.yaml
 # 3. HPO 결과 분석
 python -m cli hpo-report --opt-config configs/my_opt.yaml
 
-# 4. 최적 모델 분석
-python -m cli analyze --project MyProject --group <group> --seed <seed>
+# 4. 상위 트라이얼을 새 시드로 재학습: val로 선택, test로 보고
+python -m cli hpo-finalize configs/my_run.yaml configs/my_opt.yaml --top-k 3 --n-seeds 5
+
+# 5. 최종 모델을 held-out test 분할에서 평가
+python -m cli evaluate --project MyProject --group <group> --split test
 ```
 
 ---
@@ -41,7 +44,9 @@ python -m cli analyze --project MyProject --group <group> --seed <seed>
 | 프로젝트마다 학습 루프를 새로 작성 | 콜백 기반 루프 — 루프 자체를 수정하지 않고 확장 가능 |
 | "내 머신에서는 됐는데..." | 실행마다 Python/PyTorch/CUDA/GPU/git 해시 전체 출처 기록 |
 | 수동 하이퍼파라미터 튜닝 | Optuna + PFL 프루너로 가망 없는 트라이얼 조기 가지치기 |
-| HPO가 끝나도 결과가 블랙박스 | `hpo-report`로 파라미터 중요도(fANOVA), 경계 경고, 상위-K 트라이얼 비교 확인 |
+| HPO가 끝나도 결과가 블랙박스 | `hpo-report`로 파라미터 중요도(fANOVA), 경계 경고, 상위-K 트라이얼의 시드 간 표준편차와 주의사항 확인 |
+| HPO 최적값이 낙관적으로 편향됨 (winner's curse) | `hpo-finalize`가 상위 트라이얼을 새 시드로 재학습해 val로 선택하고 test 손실을 95% 신뢰구간과 함께 보고 |
+| 검증 손실을 모델 선택과 최종 보고에 함께 사용 | `(train, val, test)` 3분할; 최종 수치는 `evaluate --split test`로 |
 | 묵시적 과적합 또는 그래디언트 폭발 | `GradientMonitorCallback`과 `OverfitDetectionCallback`이 자동 감지 후 W&B에 로깅 |
 | 지난달 결과를 재현할 수 없음 | 결정론적 다중 시드 학습 + 체크포인트 재개 |
 
@@ -65,11 +70,14 @@ python -m cli train \        ← Optuna + PFL 프루너로 HPO 실행
 python -m cli hpo-report     ← 파라미터 중요도, 경계 경고, 상위-K 트라이얼
         │
         ▼
+python -m cli hpo-finalize   ← 상위-K를 새 시드로 재학습, val로 선택, test 보고
+        │
+        ▼
 python -m cli train \        ← 최적 파라미터로 최종 다중 시드 학습
   configs/my_best.yaml
         │
         ▼
-python -m cli analyze        ← 결과 검증 및 플롯 생성
+python -m cli evaluate       ← held-out test 분할에서 평균 ± 표준편차, 95% CI
 ```
 
 </div>
@@ -80,13 +88,13 @@ python -m cli analyze        ← 결과 검증 및 플롯 생성
 
 **Phase 3 — 진단 포함 학습.** 콜백 시스템이 학습 전반에 걸쳐 그래디언트 norm과 train/val 발산을 자동으로 모니터링하고, 모든 내용을 W&B에 로깅합니다.
 
-**Phase 4 — Optuna + PFL 프루너를 활용한 HPO.** 커스텀 PFL (Predicted Final Loss) 프루너가 초기 손실 이력에 지수 감소 곡선을 피팅해, GPU 시간을 낭비하기 전에 트라이얼을 조기 가지치기합니다.
+**Phase 4 — Optuna + PFL 프루너를 활용한 HPO.** PFL 프루너(`pruner.PFLPruner`)는 실행 중인 트라이얼이 **같은 에폭, 같은 시드**에서 상위-K 완료 트라이얼 모두보다 나쁠 때만 가지치기합니다. 또한 **순위 검사**를 통과한 에폭에서만 가지치기합니다: 완료된 트라이얼들에서 해당 에폭의 값과 최종 값의 Spearman 상관계수가 `rank_rho_min`(기본 0.8) 이상이어야 합니다. 순위가 언제 안정되는지는 문제마다 다르므로(실제 HPO study 세 개에서 에폭 5의 상관계수는 0.15, 0.85, 0.22) 고정된 warmup 비율 대신 순위 검사가 가지치기 시점을 정하고, `n_warmup_epochs`는 최소값 역할만 합니다. 꼬리 구간 최소제곱 피팅으로 얻은 예측 최종 손실(`predicted_final_loss`)은 보고용으로만 쓰입니다. 기본 TPE 샘플러는 `multivariate`, `group`, `constant_liar`를 켠 상태로 실행됩니다.
 
-**Phase 5 — HPO 분석.** `hpo-report`가 Optuna SQLite 데이터베이스를 읽어 fANOVA 기반 파라미터 중요도, 경계 경고(탐색 공간 끝에 최적값이 있다면 범위를 넓혀야 한다는 신호), 상위-K 트라이얼 순위 표를 생성합니다.
+**Phase 5 — HPO 분석.** `hpo-report`가 Optuna SQLite 데이터베이스를 읽어 fANOVA 기반 파라미터 중요도, 경계 경고(탐색 공간 끝에 최적값이 있다면 범위를 넓혀야 한다는 신호), 트라이얼별 시드 간 표준편차가 포함된 상위-K 순위 표, 주의사항 목록을 생성합니다. 이어서 `hpo-finalize`가 상위-K 트라이얼을 HPO에서 쓰지 않은 새 시드로 재학습(프로젝트 `<project>_Final`)해 새 시드의 검증 손실로 순위를 매기고, 각 후보의 test 손실과 `optimism`(새 시드 val 평균 − HPO 값)을 보고합니다.
 
-**Phase 6 — 최종 학습.** 최적 HPO 파라미터를 `best.yaml`로 저장하고, 다중 시드로 확장해 완전히 학습합니다.
+**Phase 6 — 최종 학습.** 선택된 HPO 파라미터를 `best.yaml`로 저장하고, 다중 시드로 확장해 완전히 학습합니다.
 
-**Phase 7 — 분석.** `analyze`가 체크포인트를 인터랙티브하게 불러와 검증 세트에서 평가합니다.
+**Phase 7 — 분석.** `analyze`가 시드 하나를 검증 세트에서 설정의 criterion과 metrics로 평가하고, `evaluate --split test`가 그룹의 모든 시드를 held-out test 분할에서 평가해 평균 ± 표준편차와 95% 신뢰구간을 보고합니다.
 
 ---
 
@@ -108,8 +116,10 @@ Agent: configs/SolarFlux_v0.3/fluxnet_run.yaml 생성
        preflight를 실행해 설정 오류 확인
        최적 SPlus + ExpHyperbolicLR 기본값으로 HPO 실행
        hpo-report를 실행해 결과 분석
-       최적 파라미터 추출 → fluxnet_best.yaml
+       hpo-finalize로 상위 트라이얼을 새 시드에서 재확인
+       선택된 파라미터 추출 → fluxnet_best.yaml
        최종 다중 시드 학습 시작
+       evaluate로 held-out test 손실 보고
 ```
 
 이 skill에는 도메인 지식이 내장되어 있습니다: SPlus의 올바른 lr 범위(일반적인 1e-5~1e-2가 아닌 1e-3~1e+0), hyperbolic 스케줄러에서 `total_steps`를 HPO `epochs`와 동기화해서는 안 되는 이유, 그리고 경계 경고를 해석하는 방법. 일일이 외우지 않아도 연구 수준의 기본값을 바로 활용할 수 있습니다.
@@ -161,7 +171,8 @@ git clone https://github.com/Axect/pytorch_template.git && cd pytorch_template
 # 설치 (uv 권장)
 uv venv && source .venv/bin/activate
 uv pip install -U torch wandb rich beaupy numpy optuna matplotlib \
-  scienceplots typer tqdm pyyaml pytorch-optimizer pytorch-scheduler
+  scienceplots typer tqdm pyyaml pytorch-optimizer pytorch-scheduler \
+  scikit-learn   # scikit-learn: hpo-report의 fANOVA 파라미터 중요도에 필요
 
 # 환경 확인
 python -m cli doctor
@@ -194,6 +205,7 @@ scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
 criterion: torch.nn.MSELoss
 criterion_config: {}
 data: recipes.regression.data.load_data                # 임의의 load_data() 함수를 가리킴
+metrics: [mae, r2]                                     # 추가 검증 지표, val_mae / val_r2로 로깅
 seeds: [89, 231, 928, 814, 269]                        # 다중 시드 재현성
 epochs: 150
 batch_size: 256
@@ -228,11 +240,12 @@ scheduler_config:
 | `NaNDetectionCallback` | 5 | NaN/Inf 손실 감지 및 중단 신호 |
 | `OptimizerModeCallback` | 10 | SPlus/ScheduleFree 학습/평가 모드 전환 |
 | `GradientMonitorCallback` | 12 | 그래디언트 폭발 감지, grad norm을 W&B에 로깅 |
-| `LossPredictionCallback` | 70 | PFL 프루너를 위한 최종 손실 예측 |
+| `LossPredictionCallback` | 70 | 최종 손실 예측 (`predicted_final_loss`, 보고용) |
 | `OverfitDetectionCallback` | 75 | train/val 발산 감지, gap ratio를 W&B에 로깅 |
 | `WandbLoggingCallback` | 80 | 모든 지표를 Weights & Biases에 로깅 |
 | `PrunerCallback` | 85 | Optuna 프루너에 보고, TrialPruned 발생 |
 | `EarlyStoppingCallback` | 90 | patience 기반 조기 종료 |
+| `BestWeightsCallback` | 93 | 최저 `val_loss` 에폭의 가중치를 `best_weights.pt`에 보관 (`restore_best_weights` 또는 HPO `objective: best`일 때) |
 | `CheckpointCallback` | 95 | 주기적/최적 모델 체크포인트 저장 |
 
 `TrainingCallback`을 상속하는 것만으로 사용자 정의 동작을 추가할 수 있습니다 — 학습 루프는 전혀 수정 불필요:
@@ -312,7 +325,7 @@ python -m cli monitor --hpo   # .db 파일 자동 감지
 │ Import paths & device   │  PASS  │                                          │
 │ Semantic validation     │  PASS  │                                          │
 │ Object instantiation    │  PASS  │                                          │
-│ Data loading            │  PASS  │ train=8000, val=2000                     │
+│ Data loading            │  PASS  │ train=8000, val=1000, test=1000          │
 │ Forward pass            │  PASS  │ output=(256, 1), loss=0.512341           │
 │ Shape check             │  PASS  │                                          │
 │ Gradient check          │  PASS  │ grad norm=0.034821                       │
@@ -323,7 +336,7 @@ python -m cli monitor --hpo   # .db 파일 자동 감지
 All pre-flight checks passed.
 ```
 
-머신이 읽을 수 있는 출력이 필요하다면 `--json`을 사용하세요 (agent skill이 자동 파싱에 활용):
+머신이 읽을 수 있는 출력이 필요하다면 `--json`을 사용하세요 (agent skill이 자동 파싱에 활용). 데이터 함수가 `(train, val)`만 반환하면 preflight가 held-out test 분할이 없다고 WARN을 표시합니다:
 
 ```bash
 python -m cli preflight configs/my_run.yaml --device cuda:0 --json
@@ -339,8 +352,8 @@ Trials: 50 total, 38 completed, 11 pruned, 1 failed
 
 Best Trial #23
   Value: 0.003241
-  Group: MLP_n_64_l_4_SP_lr_2.3e-01_EHLS_t_150_u_300_m_1e-06
-  optimizer_config_lr: 0.231
+  Group: MLP_n_64_l_4_SP_lr_9.1e-01_EHLS_t_150_u_300_m_1e-06
+  optimizer_config_lr: 0.912
   net_config_layers: 4
 
          Parameter Importance
@@ -352,10 +365,18 @@ Best Trial #23
 └─────────────────────────┴──────────────────────────────────────┘
 
 Boundary Warnings:
-  optimizer_config_lr=0.231 at UPPER boundary [1e-3, 1e+0]
+  optimizer_config_lr=0.912 at UPPER boundary [1e-3, 1e+0]
 ```
 
-경계 경고는 옵티마이저가 더 넓은 탐색 범위에서 이득을 볼 수 있다는 의미입니다. Skill이 이를 자동으로 감지해 재실행 전에 범위를 넓히도록 안내합니다.
+경계 경고는 옵티마이저가 더 넓은 탐색 범위에서 이득을 볼 수 있다는 의미입니다. `log: true` 파라미터는 5% 여유를 로그 공간에서 잽니다. Skill이 이를 자동으로 감지해 재실행 전에 범위를 넓히도록 안내합니다. 상위-K 표에는 트라이얼별 시드 간 표준편차가 함께 표시되고, **Caveats** 목록이 중요도를 계산할 수 없는 경우(오류 메시지 포함, 예: scikit-learn 미설치), 불안정한 중요도(완료된 트라이얼 30개 미만), 최적-차순위 차이가 표준오차의 2배 미만인 경우를 알려 줍니다.
+
+Study의 최적값은 같은 시드와 같은 검증 분할에서 잡음이 섞인 여러 트라이얼 중 최소값이므로 낙관적으로 편향됩니다. `hpo-finalize`가 이를 보정합니다:
+
+```bash
+python -m cli hpo-finalize configs/my_run.yaml configs/my_opt.yaml --top-k 3 --n-seeds 5
+```
+
+상위-K 완료 트라이얼을 study가 쓰지 않은 시드로 `<project>_Final` 프로젝트에 재학습하고, 새 시드의 검증 손실로 선택한 뒤 각 후보의 test 손실(95% 신뢰구간)과 `optimism`(새 시드 val 평균 − HPO 값)을 보고합니다. 보고서는 `runs/<project>_Final/finalize_<study>.json`에 저장됩니다.
 
 ---
 
@@ -397,6 +418,12 @@ criterion_config:
 <details>
 <summary><strong>사용자 정의 지표</strong></summary>
 
+```yaml
+metrics: [mse, mae, r2, my_module.MyMetric]   # 내장: mse, mae, r2, accuracy
+```
+
+각 지표는 매 에폭 전체 검증 세트에서 한 번 계산되어 `metrics.csv`와 W&B에 `val_<name>`으로 로깅됩니다. `evaluate`와 `analyze`도 같은 지표를 보고합니다. 레지스트리를 직접 사용할 수도 있습니다:
+
 ```python
 from metrics import MetricRegistry
 registry = MetricRegistry(["mse", "mae", "r2", "my_module.MyMetric"])
@@ -408,14 +435,16 @@ results = registry.compute(y_pred, y_true)
 <details>
 <summary><strong>사용자 정의 데이터</strong></summary>
 
-`(train_dataset, val_dataset)`을 반환하는 `load_data()` 함수가 있는 모듈을 생성하고, 설정에서 해당 경로를 지정하세요:
+`(train_dataset, val_dataset, test_dataset)`을 반환하는 `load_data()` 함수가 있는 모듈을 생성하고, 설정에서 해당 경로를 지정하세요:
 
 ```python
 # recipes/myproject/data.py
 def load_data():
     # 데이터셋 구성
-    return train_dataset, val_dataset
+    return train_dataset, val_dataset, test_dataset
 ```
+
+검증 분할은 조기 종료, 체크포인트, 가지치기, HPO 선택에 쓰이고, test 분할은 `evaluate`와 `hpo-finalize`에서만 쓰입니다. `(train_dataset, val_dataset)`만 반환해도 동작하지만, 그러면 편향 없는 최종 추정치를 얻을 수 없습니다.
 
 ```yaml
 data: recipes.myproject.data.load_data
@@ -431,14 +460,14 @@ data: recipes.myproject.data.load_data
 
 ```
 pytorch_template/
-├── cli.py              # CLI: train, preflight, validate, preview, doctor, analyze, hpo-report, monitor, update-skills
+├── cli.py              # CLI: train, preflight, validate, preview, doctor, analyze, evaluate, hpo-report, hpo-finalize, monitor, update-skills
 ├── config.py           # RunConfig (frozen, 3단계 검증) + OptimizeConfig
-├── util.py             # Trainer, run(), 데이터 로딩
-├── callbacks.py        # 12개 내장 콜백 + CallbackRunner
+├── util.py             # Trainer, run(), 데이터 로딩, evaluate_group(), finalize_study()
+├── callbacks.py        # 13개 내장 콜백 + CallbackRunner
 ├── checkpoint.py       # CheckpointManager + SeedManifest
 ├── provenance.py       # 환경 캡처 + 설정 해싱
 ├── pruner.py           # Optuna용 PFL 프루너
-├── metrics.py          # 지표 레지스트리 (MSE, MAE, R2)
+├── metrics.py          # 지표 레지스트리 (MSE, MAE, R2, accuracy)
 ├── model.py            # 내장 MLP
 ├── configs/            # YAML 설정 템플릿
 ├── recipes/            # 예제 레시피 (회귀, 분류)
@@ -458,8 +487,10 @@ pytorch_template/
 | `python -m cli validate <config>` | 구조적 + 런타임 설정 검증만 실행 |
 | `python -m cli preview <config>` | 모델 아키텍처 및 파라미터 수 출력, 학습 없음 |
 | `python -m cli doctor` | Python, PyTorch, CUDA, wandb, 필수 패키지 확인 |
-| `python -m cli hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO 결과 분석: 파라미터 중요도, 경계 경고, 상위-K |
-| `python -m cli analyze [--project P] [--group G] [--seed S] [--device DEV]` | 학습된 모델 체크포인트 평가 |
+| `python -m cli hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO 결과 분석: 파라미터 중요도, 경계 경고, 상위-K와 시드 간 표준편차, 주의사항 |
+| `python -m cli hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--device DEV] [--json]` | 상위-K HPO 트라이얼을 새 시드로 재학습; val로 선택, test ± 95% CI 보고 |
+| `python -m cli evaluate [--project P] [--group G] [--split train\|val\|test] [--device DEV] [--json]` | 그룹의 모든 시드를 한 분할(기본 `test`)에서 평가: 손실 + 지표, 평균 ± 표준편차, 95% CI |
+| `python -m cli analyze [--project P] [--group G] [--seed S] [--device DEV]` | 시드 하나의 검증 손실 + 지표 (설정의 criterion 사용) |
 | `python -m cli monitor [PATH] [--interval MS] [--list]` | 실시간 TUI 모니터 실행 (또는 가용한 런 목록 표시) |
 | `python -m cli update-skills [--agent AGENT] [--copy] [--uninstall]` | Claude Code, Codex, Forge용 skill 설치/업데이트 |
 

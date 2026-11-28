@@ -260,7 +260,7 @@ def test_resume_reproduces_uninterrupted_run(tmp_path, monkeypatch):
     cfg = default_run_config().with_overrides(
         wandb=False, epochs=8, seeds=[1], scheduler_config={"T_max": 8})
     torch.manual_seed(0)
-    dl_train, dl_val = build_dataloaders(cfg, *load_data(n=200))
+    dl_train, dl_val = build_dataloaders(cfg, *load_data(n=200)[:2])
 
     def history(group):
         path = tmp_path / "runs" / cfg.project / group / "1" / "metrics.csv"

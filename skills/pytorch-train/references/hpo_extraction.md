@@ -1,6 +1,8 @@
 # HPO Best Parameter Extraction
 
-Procedure for extracting the best hyperparameters from a completed Optuna study and creating `best.yaml`.
+Procedure for extracting the selected hyperparameters from a completed Optuna study and creating `best.yaml`.
+
+The study's `best_trial` is the minimum over many noisy trials evaluated on the same seeds and the same validation split, so its value is optimistic and it may only be the luckiest trial. Run `hpo-finalize` first (Step 2) and build `best.yaml` from the trial it selects.
 
 ---
 
@@ -20,9 +22,29 @@ ls *.db
 
 ---
 
-## Step 2: Load Study and Extract Best Trial
+## Step 2: Re-check the Top Trials on Fresh Seeds
+
+```bash
+python -m cli hpo-finalize configs/<DIR>/<model>_run.yaml configs/<DIR>/<model>_opt.yaml \
+  --top-k 3 --n-seeds 5 --device cuda:0 --json
+```
+
+This re-trains the top-3 COMPLETE trials on 5 seeds disjoint from the HPO seeds (project `<PROJECT>_Final`), ranks them by the fresh-seed validation mean, and evaluates each on the test split. It writes `runs/<PROJECT>_Final/finalize_<STUDY_NAME>.json` with:
+
+- `selected_trial` — trial number to use for `best.yaml` (lowest fresh-seed val mean)
+- `selected_test` — test summary of that trial (`loss.mean`, `loss.std`, `loss.ci95`, plus metrics); `null` without a test split
+- `candidates[]` — per trial: `trial`, `hpo_value`, `params`, `group`, `val`, `test`, `val_mean`, `optimism` (fresh val mean − HPO value)
+
+It trains `top_k × n_seeds` runs of run.yaml length, so queue it with pueue for long runs. Re-running skips completed seeds. Select on val only; never pick a candidate by its test loss.
+
+---
+
+## Step 3: Load Study and the Selected Trial
 
 ```python
+import json
+import os
+
 import optuna
 import yaml
 
@@ -30,16 +52,23 @@ import yaml
 PROJECT = "<PROJECT>_v<VERSION>_<MODEL>"
 STUDY_NAME = "<MODEL>_TPE"  # Must match opt.yaml study_name
 DB_PATH = f"{PROJECT}_Opt.db"
+FINALIZE_REPORT = f"runs/{PROJECT}_Final/finalize_{STUDY_NAME}.json"
 
 study = optuna.load_study(
     study_name=STUDY_NAME,
     storage=f"sqlite:///{DB_PATH}"
 )
 
-# ── Best trial info ──
-trial = study.best_trial
-print(f"Best trial: #{trial.number}")
-print(f"Best value: {trial.value}")
+# ── Selected trial (hpo-finalize), falling back to the HPO best trial ──
+if os.path.exists(FINALIZE_REPORT):
+    with open(FINALIZE_REPORT) as f:
+        selected = json.load(f)["selected_trial"]
+    trial = next(t for t in study.trials if t.number == selected)
+else:
+    print("No hpo-finalize report; using study.best_trial (optimistic)")
+    trial = study.best_trial
+print(f"Selected trial: #{trial.number}")
+print(f"HPO value: {trial.value}")
 print(f"Group name: {trial.user_attrs.get('group_name', 'N/A')}")
 print(f"\nParameters:")
 for key, value in trial.params.items():
@@ -48,7 +77,7 @@ for key, value in trial.params.items():
 
 ---
 
-## Step 3: Map Parameters to YAML Structure
+## Step 4: Map Parameters to YAML Structure
 
 Optuna flattens parameter names as `<category>_<param>`. Map them back:
 
@@ -86,7 +115,7 @@ def map_params_to_yaml(params: dict) -> dict:
 
 ---
 
-## Step 4: Create best.yaml
+## Step 5: Create best.yaml
 
 ```python
 import copy
@@ -158,8 +187,10 @@ Save as `extract_best.py` and run:
 
 ```python
 #!/usr/bin/env python
-"""Extract best HPO params and create best.yaml."""
+"""Extract the selected HPO params and create best.yaml."""
 
+import json
+import os
 import optuna
 import yaml
 import copy
@@ -168,6 +199,7 @@ import sys
 # ── Configuration (edit these) ──
 PROJECT_OPT = "<PROJECT>_v<VERSION>_<MODEL>_Opt"  # DB project name
 STUDY_NAME = "<MODEL>_TPE"
+FINALIZE_REPORT = f"runs/{PROJECT_OPT[:-len('_Opt')]}_Final/finalize_{STUDY_NAME}.json"
 RUN_CONFIG = "configs/<DIR>/<model>_run.yaml"
 BEST_CONFIG = "configs/<DIR>/<model>_best.yaml"
 FULL_EPOCHS = 150
@@ -203,8 +235,14 @@ def main():
             print(f"  - {s.study_name} ({s.n_trials} trials)")
         sys.exit(1)
 
-    trial = study.best_trial
-    print(f"Best trial #{trial.number}: {trial.value}")
+    if os.path.exists(FINALIZE_REPORT):
+        with open(FINALIZE_REPORT) as f:
+            selected = json.load(f)["selected_trial"]
+        trial = next(t for t in study.trials if t.number == selected)
+        print(f"Selected trial #{trial.number} (hpo-finalize): HPO value {trial.value}")
+    else:
+        trial = study.best_trial
+        print(f"Best trial #{trial.number}: {trial.value} (no hpo-finalize report; optimistic)")
 
     # Load base config
     with open(RUN_CONFIG, 'r') as f:
@@ -258,7 +296,8 @@ If all trials were pruned:
 completed = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
 if not completed:
     print("No completed trials. Consider:")
-    print("  - Reducing PFLPruner aggressiveness (increase n_startup_trials)")
+    print("  - Reducing PFLPruner aggressiveness (increase n_startup_trials, top_k or rank_rho_min)")
+    print("  - Checking for diverging trials (a non-finite loss always prunes)")
     print("  - Increasing HPO epochs")
     print("  - Widening search space")
 ```
@@ -278,4 +317,9 @@ After creating best.yaml, validate:
 ```bash
 python -m cli validate configs/<DIR>/<model>_best.yaml
 python -m cli preview configs/<DIR>/<model>_best.yaml
+```
+
+After training it, report the held-out test loss of its group (not the HPO value):
+```bash
+python -m cli evaluate --project <PROJECT> --group <GROUP> --split test --json
 ```

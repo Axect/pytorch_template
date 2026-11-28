@@ -47,13 +47,18 @@ direction: minimize
 
 sampler:
   name: optuna.samplers.TPESampler
+  kwargs:
+    multivariate: true      # joint model of interacting parameters (lr x min_lr)
+    group: true             # needed with multivariate for conditional spaces
+    constant_liar: true     # parallel workers: avoid proposing the same point
 
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10
-    n_warmup_epochs: 10
+    n_warmup_epochs: 2      # hard minimum; the rank check decides when pruning is reliable
     top_k: 10
+    rank_rho_min: 0.8       # Spearman(value at this epoch, final value) over completed trials
     # target_epoch defaults to the run config's epochs
 
 search_space:
@@ -97,6 +102,8 @@ SPlus (from `pytorch_optimizer`) is a second-order-inspired optimizer that appli
 
 This is why the HPO range for `lr` must be `[1e-3, 1e+0]` (log scale). If you narrow it to `[1e-5, 1e-2]` — a reasonable range for Adam — you will miss the effective region entirely and HPO will return a suboptimal result. Do not change this range.
 
+The template's own regression task shows how large the effect is (SPlus + ExpHyperbolicLR MLP, 50 epochs, data noise floor 0.0025). The previous `run_template.yaml` default `lr: 1e-3` trained to a validation loss of 0.74 (R² about 0). On 5 fresh seeds per candidate, `lr: 0.1` reached 0.0254 ± 0.0042 (R² 0.951), `lr: 0.3` 0.0085 ± 0.0016 (R² 0.984, test 0.0089), and `lr: 0.5` 0.0071 ± 0.0039 with one seed at 0.0137. The template now uses `lr: 0.3` (lower seed variance than 0.5) and `upper_bound: 400`. In HPO, the previous search range `[1e-3, 1e-2]` put the best trial at its `1e-2` upper edge with only R² 0.08 (val 0.49); `[1e-3, 0.3]` reached 0.0069 with `lr` 0.27, still at the edge; `[0.03, 3]` reached 0.0045 with `lr` 0.67, inside the range. `configs/optimize_template.yaml` therefore searches `lr` in `[1e-2, 1.0]` (log) and `layers` in `[2, 5]`. It does not search `upper_bound`: in the two wide-`lr` studies the fANOVA importances were `lr` 0.726 / `min_lr` 0.272 / `layers` 0.001 / `upper_bound` 0.001 / `nodes` 0.000 and `lr` 0.744 / `min_lr` 0.110 / `nodes` 0.104 / `layers` 0.041 / `upper_bound` 0.000, so the best trials sitting at its upper edge were noise. It stays fixed in the run config, as the next section explains.
+
 ### ExpHyperbolicLR: epoch-insensitive ordering
 
 `ExpHyperbolicLR` (from `pytorch_scheduler`) has an unusual property: **the relative ordering of two configurations by validation loss after 10 epochs is the same as their ordering after 150 epochs**, provided the schedule shapes are comparable.
@@ -111,7 +118,7 @@ This means you can set `epochs: 10` in the HPO run config and get reliable resul
 |---|---|---|
 | `epochs` | 10 | 150 |
 | `scheduler_config.total_steps` | 10 | 150 |
-| `scheduler_config.upper_bound` | (fixed, e.g. 250) | same |
+| `scheduler_config.upper_bound` | (fixed, e.g. 400) | same |
 | `seeds` | `[42]` | `[58, 89, 231, 928, 814]` |
 
 The `upper_bound` stays the same in both runs because it controls the asymptotic behavior of the schedule, not the number of steps.
@@ -120,22 +127,33 @@ The `upper_bound` stays the same in both runs because it controls the asymptotic
 
 ## PFL Pruner
 
-Running every HPO trial to completion is wasteful. Most bad configurations reveal themselves early. The `PFLPruner` (Predicted Final Loss Pruner) exploits this by predicting where a trial will end up and stopping it early if the prediction is poor.
+Running every HPO trial to completion is wasteful. Most bad configurations reveal themselves early. The `PFLPruner` stops a trial when it is already worse, at the same point of training, than every one of the best completed trials, and only at epochs where the current ranking is known to predict the final one.
 
 ### How it works
 
-1. **Startup phase**: the first `n_startup_trials` trials run to completion unconditionally. These populate the "top-K" reference set.
-2. **Warmup phase**: within each trial, the first `n_warmup_epochs` epochs are never pruned. This gives the loss enough data to fit.
-3. **Prediction** (`util.predict_final_loss`): the validation-loss history is EMA-smoothed. A shifted exponential $L(t) = a e^{-bt} + c$ is then fitted through three anchor points (at 1/3, 2/3 and the end of the history) and evaluated at the final epoch $t = \text{target\_epoch} - 1$ to give the Predicted Final Loss (PFL). Non-convergent curves fall back to a damped linear extrapolation. With several seeds, the PFL is averaged over the seeds that have reported values.
-4. **Pruning decision**: if the current trial's PFL is higher (worse) than the worst PFL in the top-K set, the trial is pruned. A non-finite loss is always pruned.
+At epoch $e$ of seed $s$ of a running trial:
 
-Only trials that **completed** (all seeds ran to the end) enter the top-K set or count toward `n_startup_trials`. Pruned and failed trials are discarded.
+1. **Divergence**: a non-finite latest value prunes the trial immediately.
+2. **Startup and warmup**: nothing is pruned until `n_startup_trials` trials have completed, or before epoch `n_warmup_epochs` of the trial. The warmup is only a hard minimum; the rank check decides when pruning becomes reliable.
+3. **Rank check**: over the completed trials (at least `min_rank_trials`, default 5, that ran past epoch $e$), the Spearman rank correlation between the seed-$s$ value after epoch $e$ and the seed-$s$ final value must be at least `rank_rho_min` (default 0.8). Below that, the ranking at this epoch does not yet predict the final ranking for this problem, and no trial is pruned at this epoch. `PFLPruner.rank_reliability(seed, epoch)` returns this correlation (`NaN` with too few completed trials); `pruner.spearman` computes it with average ranks for ties.
+4. **Same-epoch, same-seed comparison**: the running trial's latest value, averaged over the seeds it has reported, is compared with each top-K trial's values **at the same epochs of the same seeds**. The trial is pruned when it is worse than every top-K trial, i.e. worse than the worst of them. Nothing is extrapolated.
 
-**Persistence.** When a trial completes, its per-seed validation curves are stored as the trial user attribute `pruner_seed_curves`. Before each trial, `run()` rebuilds the pruner's statistics from the study storage (`PFLPruner.sync_with_study`). So restarting a study (`load_if_exists`) keeps pruning active instead of starting a new startup phase, and several worker processes sharing the same storage use the same top-K set.
+Comparing at the same horizon needs no model of the loss curve, and because all trials share the run config's seed list and LR schedule shape, the seed-to-seed noise and the schedule cancel. The epoch at which the current ranking predicts the final one depends strongly on the problem, which is why a fixed warmup fraction cannot fit every study and the rank check gates pruning instead. In three no-pruning HPO studies replayed offline (real GPU runs, 2 seeds each: R1 = template SPlus + ExpHyperbolicLR MLP, 40 trials × 50 epochs; R2 = AdamW + cosine MLP, 40 × 50; C = FashionMNIST CNN, 16 × 15), the Spearman correlation with the final ranking was:
+
+| Epoch | R1 | R2 | C |
+|---|---|---|---|
+| 5 | 0.15 | 0.85 | 0.22 |
+| 10 | 0.72 | 0.89 | 0.84 |
+
+**Why not prune on the predicted final loss?** `util.predict_final_loss` fits $L(t) = a e^{-bt} + c$ by least squares to the raw tail of a curve and evaluates it at $t = \text{target\_epoch} - 1$. As an estimate of the final loss it is unbiased in these studies (median bias about 0 from epoch 15 on R1 and R2, where the earlier EMA + 3-anchor fit was +3% on R1 and up to +276% on R2 at epoch 10). As a pruning signal, extrapolated values still cut good trials: on R1 with `n_startup_trials: 5`, `top_k: 3`, and a 30% warmup, comparing predicted final losses pruned all 3 of the true top-3 trials (the best kept trial was 3.0% worse than the true best), while the same-epoch comparison pruned none. Across 7 pruner settings × 3 studies the same-epoch rule was never worse. The only remaining misses were in C with `n_startup_trials: 5` and `top_k: 3` (16 trials), where every rule failed; the rank check reduced that to 1 top-3 trial. The predicted final loss is therefore kept for reporting only: the `predicted_final_loss` column of `LossPredictionCallback`, and `PFLPruner.top_pairs`, the `(final loss, predicted final loss)` pairs of the top-K trials.
+
+Only trials that **completed** (all seeds ran to the end with finite values) enter the top-K set, the rank-check pool, or count toward `n_startup_trials`. Pruned and failed trials are discarded.
+
+**Persistence.** When a trial completes, its per-seed validation curves are stored as the trial user attribute `pruner_seed_curves`. Before each trial, `run()` rebuilds the top-K set and the rank-check pool from the study storage (`PFLPruner.sync_with_study`). So restarting a study (`load_if_exists`) keeps pruning active instead of starting a new startup phase, and several worker processes sharing the same storage use the same state.
 
 **Intermediate values.** Every epoch of every seed is also recorded with `trial.report(val_loss, step)`, where `step = seed_index * epochs + epoch`. It is therefore visible in Optuna's storage/dashboard.
 
-The result: **approximately 40% GPU time savings** compared to running all trials to completion, with no loss in the quality of the best trial found.
+Pruning cannot recover a trial it stopped, so check `hpo-finalize` (below) rather than assuming the best trial was found.
 
 ### Configuration parameters
 
@@ -144,12 +162,17 @@ pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10   # Run these unconditionally to build a reference
-    n_warmup_epochs: 10    # Within each trial, never prune before this epoch
-    top_k: 10              # Size of the reference set
-    # target_epoch: 10    # Optional. Default: the run config's `epochs`
+    n_warmup_epochs: 5     # Hard minimum: never prune before this epoch
+    top_k: 10              # Prune only trials worse than all top-K at the same epoch/seed
+    rank_rho_min: 0.8      # Rank check threshold (Spearman, current vs final value)
+    # min_rank_trials: 5   # Completed trials needed for the rank check
+    # target_epoch: 50     # Horizon of the reported predicted final loss. Default: the run config's `epochs`
 ```
 
-Leave `target_epoch` unset: `run()` sets it to the run config's `epochs`, so the pruner predicts the loss at the actual end of training. In simulated HPO studies with exponential-decay curves, using the true end epoch ranked trials better than a mismatched fixed value (Spearman 0.96–0.97 vs 0.60–0.86 when `epochs` was 20 or 100 instead of 50). Set it explicitly only if you deliberately want to rank by a longer horizon.
+- `n_warmup_epochs`: keep it small (5 in the template; 2–3 for a 10-epoch HPO). It no longer has to guess when the ranking settles.
+- `rank_rho_min`: raise it to prune more conservatively, lower it to prune earlier. With fewer than `min_rank_trials` completed trials that reached the epoch, nothing is pruned.
+- `top_k`: larger values make pruning more conservative, since a trial must be worse than all of them. With few trials (C above: 16), small `n_startup_trials` / `top_k` values risk cutting good trials under any rule.
+- `target_epoch`: leave it unset; `run()` sets it to the run config's `epochs`, so the reported prediction refers to the actual end of training. It does not affect pruning.
 
 ### Native Optuna pruners
 
@@ -167,7 +190,7 @@ pruner:
 
 ### Objective
 
-`objective: final` (default) optimizes the seed-averaged validation loss of the **last** trained epoch. `objective: best` uses each seed's **lowest** validation loss (taken from `metrics.csv`). Use `best` when early stopping is enabled, since `final` would otherwise score the epoch at which patience ran out. A diverged seed counts as `inf` either way.
+`objective: final` (default) optimizes the seed-averaged validation loss of the **last** trained epoch. `objective: best` uses each seed's **lowest** validation loss (taken from `metrics.csv`), and also turns on the best-epoch restore: `model.pt` of every trial seed holds that lowest-loss epoch (see `restore_best_weights` in Chapter 2), so the saved model matches the reported value. Use `best` when early stopping is enabled, since `final` would otherwise score the epoch at which patience ran out. A diverged seed counts as `inf` either way.
 
 ---
 
@@ -191,10 +214,10 @@ Trials: 50 total, 28 completed, 19 pruned, 3 failed
 
 Best Trial #17
   Value: 0.000312
-  Group: MLP_n_64_l_4_SP_l_3.4210e-02_EHLRS_t_10_u_250_m_1.2345e-06[17]
+  Group: MLP_n_64_l_4_SP_l_3.4210e-02_EHLRS_t_10_u_400_m_1.2345e-07[17]
   net_config_layers: 4
   optimizer_config_lr: 0.03421
-  scheduler_config_min_lr: 1.23e-06
+  scheduler_config_min_lr: 1.23e-07
 
 ┌─────────────────────────────────────────────────────┐
 │               Parameter Importance                  │
@@ -205,28 +228,72 @@ Best Trial #17
 └─────────────────────────┴───────────────────────────┘
 
 Boundary Warnings:
-  scheduler_config_min_lr=1.23e-06 at LOWER boundary [1e-07, 1e-03]
+  scheduler_config_min_lr=1.23e-07 at LOWER boundary [1e-07, 1e-03]
 
-┌──────────────────────────────────────────────────┐
-│                  Top 5 Trials                    │
-├────┬──────────┬─────────┬───────────┬────────────┤
-│ #  │ Value    │ layers  │ lr        │ min_lr     │
-├────┼──────────┼─────────┼───────────┼────────────┤
-│ 17 │ 0.000312 │ 4       │ 3.4210e-2 │ 1.2345e-6  │
-│ 23 │ 0.000389 │ 4       │ 2.9876e-2 │ 8.9123e-7  │
-│  8 │ 0.000401 │ 5       │ 4.1234e-2 │ 1.5678e-6  │
-│ 31 │ 0.000445 │ 3       │ 3.8765e-2 │ 2.3456e-6  │
-│ 12 │ 0.000512 │ 4       │ 5.6789e-2 │ 9.8765e-7  │
-└────┴──────────┴─────────┴───────────┴────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                         Top 5 Trials                         │
+├────┬──────────┬──────────────┬────────┬───────────┬──────────┤
+│ #  │ Value    │ seed std (n) │ layers │ lr        │ min_lr   │
+├────┼──────────┼──────────────┼────────┼───────────┼──────────┤
+│ 17 │ 0.000312 │ n/a          │ 4      │ 3.4210e-2 │ 1.2345e-7│
+│ 23 │ 0.000389 │ n/a          │ 4      │ 2.9876e-2 │ 8.9123e-7│
+│  8 │ 0.000401 │ n/a          │ 5      │ 4.1234e-2 │ 1.5678e-6│
+│ 31 │ 0.000445 │ n/a          │ 3      │ 3.8765e-2 │ 2.3456e-6│
+│ 12 │ 0.000512 │ n/a          │ 4      │ 5.6789e-2 │ 9.8765e-7│
+└────┴──────────┴──────────────┴────────┴───────────┴──────────┘
+
+Caveats:
+  parameter importance from 28 completed trials is unstable (fANOVA needs roughly 30+); treat it as a hint
+  the best value is the minimum over many noisy trials on the same seeds and validation split, so it is optimistic; run `hpo-finalize` to re-train the top trials on fresh seeds and report the test split
 ```
 
 **How to read each section:**
 
-- **Stats**: the ratio of pruned to completed trials shows pruner effectiveness. A 40–60% prune rate is healthy. Over 80% may indicate the search space is too wide.
-- **Best trial**: the winning configuration. Use this as the basis for `best.yaml`.
-- **Parameter importance** (fANOVA): which parameters explain the most variance in trial outcomes. If one parameter dominates (>0.7), concentrate your next search around it. If all parameters are roughly equal, the search space is well-balanced.
-- **Boundary warnings**: if the best value is within 5% of a search bound, the optimum may lie outside your current range. Widen the bound in that direction and re-run HPO.
-- **Top-K table**: compare the top trials. If they cluster tightly in one parameter (e.g., all top trials have `layers=4`), that parameter is well-determined. Use it as a fixed value in future runs.
+- **Stats**: the ratio of pruned to completed trials shows pruner effectiveness. The `PFLPruner` is deliberately conservative: it prunes nothing until the rank check passes and only trials worse than all of the top-K, so a low prune rate early in a study, or on problems whose ranking settles late, is expected. A very high prune rate (over 80%) may indicate the search space is too wide.
+- **Best trial**: the winning configuration on the HPO seeds. Treat it as a candidate, not a result: confirm it with `hpo-finalize`.
+- **Parameter importance** (fANOVA): which parameters explain the most variance in trial outcomes. If one parameter dominates (>0.7), concentrate your next search around it. If all parameters are roughly equal, the search space is well-balanced. With fewer than 30 completed trials the ranking is unstable. Optuna's fANOVA needs scikit-learn (in `requirements.txt` and `install_requirements.sh`); earlier versions swallowed the `ImportError` and silently showed no importances.
+- **Boundary warnings**: if the best value is within 5% of a search bound, the optimum may lie outside your current range. Widen the bound in that direction and re-run HPO. For `log: true` parameters the 5% margin is measured in log space (for `[1e-7, 1e-3]`, the lower margin ends near `1.6e-7`); with a linear margin, values such as `min_lr = 6.7e-6` were wrongly reported as "at the LOWER boundary" of `[1e-7, 1e-3]`. Parameters with a non-positive lower bound use the linear margin.
+- **Top-K table**: compare the top trials. If they cluster tightly in one parameter (e.g., all top trials have `layers=4`), that parameter is well-determined. Use it as a fixed value in future runs. The `seed std (n)` column is the sample standard deviation of the trial's per-seed objective over its `n` seeds (read from `runs/<db name>/<group>/seed_manifest.json`; with `--opt-config` it follows the study's `objective`). It is `n/a` for single-seed trials, as in this `seeds: [42]` example: the HPO itself then says nothing about seed noise, which is one more reason to run `hpo-finalize`.
+- **Caveats**: printed when importance is unavailable (with the error, e.g. a missing scikit-learn), when importance comes from fewer than 30 completed trials, and when the gap between the best and the runner-up is smaller than 2 standard errors of the best trial's seed mean (the two are not distinguishable). The last caveat is always shown: the best value is optimistic.
+
+With `--json`, the same information is printed as plain JSON (`top_k` entries carry `seed_std` and `n_seeds`; caveats are in `notes`).
+
+---
+
+## Finalizing HPO: Fresh Seeds and the Test Split
+
+The study's best value is the minimum over many trials, each evaluated on the same seeds and the same validation split. Every value contains noise, and taking the minimum selects for favourable noise, so the best value is biased low and the best trial is partly the luckiest one (the winner's curse). The validation split is also no longer independent: it has driven pruning, the sampler, and the selection.
+
+`hpo-finalize` separates selection from reporting:
+
+```bash
+python -m cli hpo-finalize configs/run.yaml configs/hpo.yaml --top-k 3 --n-seeds 5 --device cuda:0
+
+# Explicit seeds (must not overlap the run config's seeds)
+python -m cli hpo-finalize configs/run.yaml configs/hpo.yaml --seeds 101,202,303
+```
+
+1. It loads the study (`<project>_Opt.db`, `study_name` from the optimize config) and takes the `top_k` COMPLETE trials with finite values.
+2. Each trial's run config is rebuilt with `OptimizeConfig.params_of` + `trial_run_config` and re-trained on fresh seeds: `n_seeds` deterministic seeds derived from the optimize config's `seed` and disjoint from the HPO seeds (or `--seeds`; overlap is an error). Runs go to project `<project>_Final`, group `<group>[t<trial>]`, with the study's `objective`.
+3. Each candidate is evaluated on the validation and test splits for every fresh seed (`util.evaluate_group`).
+4. Candidates are ranked by the fresh-seed **validation** mean; the lowest is selected. Its **test** loss is the estimate to report.
+
+```
+       hpo-finalize: MyProject_HPO (fresh seeds [...])
+┌───────┬───────────┬────────────────────────┬───────────┬──────────────────────┐
+│ trial │ HPO value │ fresh val (mean ± std) │ optimism  │ test (mean ± 95% CI) │
+├───────┼───────────┼────────────────────────┼───────────┼──────────────────────┤
+│ 23 *  │  0.000389 │  0.000402 ± 3.1e-05    │ +1.3e-05  │  0.000410 ± 4.0e-05  │
+│ 17    │  0.000312 │  0.000417 ± 4.4e-05    │ +0.000105 │  0.000425 ± 5.1e-05  │
+│  8    │  0.000401 │  0.000431 ± 5.0e-05    │ +3e-05    │  0.000437 ± 6.2e-05  │
+└───────┴───────────┴────────────────────────┴───────────┴──────────────────────┘
+* selected on fresh-seed val. Report: runs/MyProject_Final/finalize_MyProject_HPO.json
+```
+
+`optimism` is the fresh validation mean minus the HPO value. A large positive value for the HPO winner means its HPO value was mostly luck; in the example the runner-up is selected instead. If the data function returns no test split, the test column reads `no test split` and only the validation ranking is available. Re-running the command resumes: seeds already completed in `<project>_Final` are skipped. The JSON report contains every candidate's per-seed results and summaries, the selected trial, and its test summary (`selected_test`). From Python, call `util.finalize_study(base_config, opt_config, study, top_k=3, n_seeds=5)`.
+
+{: .note }
+Use the test split once. Choosing among models by test loss, or going back to HPO after looking at it, makes the test estimate optimistic in the same way.
 
 ---
 
@@ -278,7 +345,7 @@ The HPO monitor has four tabs, navigable with `←→` or `Tab`:
 
 ## From HPO to best.yaml
 
-Once HPO completes and you have analyzed the results, create `best.yaml` for the final multi-seed run.
+Once HPO completes and you have analyzed the results, create `best.yaml` for the final multi-seed run from the trial selected by `hpo-finalize` (or the HPO best trial if you skipped it).
 
 Start from your HPO run config and make the following changes:
 
@@ -312,8 +379,8 @@ optimizer_config:
 scheduler_config:
   # 3. Set total_steps to match full epochs
   total_steps: 150
-  upper_bound: 250     # unchanged — fixed geometry
-  min_lr: 1.234e-6     # from HPO best trial
+  upper_bound: 400     # unchanged — fixed geometry
+  min_lr: 1.234e-7     # from HPO best trial
 
 # 4. Enable early stopping and checkpointing for the full run
 early_stopping_config:
@@ -337,7 +404,13 @@ Then run:
 python cli.py train best.yaml
 ```
 
-The five seeds will each train independently and log to W&B under the same group name, giving you a distribution of final validation losses to report mean ± std.
+The five seeds will each train independently and log to W&B under the same group name. Report the held-out test loss of the group:
+
+```bash
+python -m cli evaluate --project MyProject_Best --group <group> --split test
+```
+
+It prints per-seed loss and metrics, then `mean ± std` and the 95% t-interval half-width over the seeds.
 
 {: .note }
 If the boundary warning showed that `min_lr` was at the lower edge of its search range, widen the range to `[1e-8, 1e-3]` and run HPO again before creating `best.yaml`.

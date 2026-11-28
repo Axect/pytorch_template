@@ -17,7 +17,7 @@ from util import Trainer, build_dataloaders, load_data, run
 
 def _data(n=100):
     torch.manual_seed(0)
-    return load_data(n=n)
+    return load_data(n=n)[:2]
 
 
 def _model(seed=0):
@@ -263,16 +263,19 @@ def test_training_config_validation(tc):
 
 
 def test_config_hash_backward_compatible():
-    """Default training_config must not change the hash of existing configs."""
+    """Default training_config / metrics must not change the hash of existing
+    configs (written before those fields existed)."""
     import hashlib, json
     cfg = default_run_config()
-    legacy = asdict(cfg); legacy.pop("training_config")
+    legacy = asdict(cfg); legacy.pop("training_config"); legacy.pop("metrics")
     legacy_hash = hashlib.sha256(
         json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert compute_config_hash(cfg) == legacy_hash
-    # speed-only fields don't block --resume ...
+    # speed-only / logging-only / saved-weights fields don't block --resume ...
     assert compute_config_hash(cfg.with_overrides(
-        training_config={"num_workers": 4, "compile": True})) == legacy_hash
+        training_config={"num_workers": 4, "compile": True,
+                         "restore_best_weights": True},
+        metrics=["mae", "r2"])) == legacy_hash
     # ... but optimization-relevant ones do
     assert compute_config_hash(cfg.with_overrides(
         training_config={"grad_clip_norm": 1.0})) != legacy_hash
@@ -290,7 +293,7 @@ def test_group_name_suffix_only_for_non_default():
 def test_fast_tensor_loader_matches_dataloader(shuffle):
     """Same batches and same global-RNG consumption as torch DataLoader."""
     from util import FastTensorLoader
-    train_ds, _ = load_data(n=1000)  # Subset of TensorDataset
+    train_ds, _, _ = load_data(n=1000)  # Subset of TensorDataset
     torch.manual_seed(5)
     ref = [b for _ in range(3) for b in DataLoader(train_ds, batch_size=64, shuffle=shuffle)]
     ref_next = torch.rand(1)

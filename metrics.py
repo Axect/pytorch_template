@@ -33,13 +33,29 @@ class R2Metric(Metric):
         return (1 - ss_res / ss_tot).item()
 
 
+class AccuracyMetric(Metric):
+    """Top-1 accuracy for class logits ``[N, C]`` against integer labels
+    ``[N]`` (or one-hot / probability targets ``[N, C]``)."""
+    name = "accuracy"
+    def __call__(self, y_pred, y_true):
+        pred = y_pred.argmax(dim=-1)
+        target = y_true.argmax(dim=-1) if y_true.dim() == y_pred.dim() else y_true
+        return (pred == target).float().mean().item()
+
+
 class MetricRegistry:
-    """Registry that holds and computes multiple metrics."""
+    """Registry that holds and computes multiple metrics.
+
+    Metrics are computed once on the concatenated predictions of a whole
+    split (not averaged over batches), so non-additive metrics such as R² are
+    exact.
+    """
 
     BUILTIN = {
         "mse": MSEMetric,
         "mae": MAEMetric,
         "r2": R2Metric,
+        "accuracy": AccuracyMetric,
     }
 
     def __init__(self, metric_names: list[str] | None = None):

@@ -4,16 +4,17 @@ description: >
   Guide for training PyTorch models using this template's config-driven pipeline.
   Use this skill whenever the user wants to: train a model, create experiment configs
   (run.yaml / opt.yaml / best.yaml), run hyperparameter optimization (HPO) with Optuna,
-  extract best parameters from an HPO study, set up a new experiment version,
+  extract best parameters from an HPO study, re-check top HPO trials on fresh seeds,
+  evaluate a trained model on the held-out test split, set up a new experiment version,
   or scaffold a new model/data recipe. Triggers on: "train", "HPO", "optimize",
   "create config", "best params", "new experiment", "run training", "set up model",
-  "preflight check", "HPO analysis".
+  "preflight check", "HPO analysis", "hpo-finalize", "evaluate", "test loss".
 allowed-tools: Bash, Write, Read, Glob, Grep, Edit
 ---
 
 # pytorch-train
 
-Train models through this template's full pipeline: config creation, HPO, best-param extraction, and final training.
+Train models through this template's full pipeline: config creation, HPO, fresh-seed finalization, best-param extraction, final training, and held-out test evaluation.
 
 ## Usage
 
@@ -25,8 +26,8 @@ Train models through this template's full pipeline: config creation, HPO, best-p
 - `full` — Complete pipeline (Phases 1-5)
 - `config` — Create config files only (Phases 1-2)
 - `hpo` — Run HPO (Phase 3, assumes configs exist)
-- `extract` — Extract best params from completed HPO (Phase 4)
-- `train` — Run final training with best.yaml (Phase 5)
+- `extract` — Check HPO results, re-train the top trials on fresh seeds (`hpo-finalize`), and write best.yaml (Phase 4)
+- `train` — Run final training with best.yaml and evaluate it on the test split (Phase 5)
 
 ---
 
@@ -42,7 +43,7 @@ Before creating any files, confirm these with the user:
 | Task type | regression / classification | Determines criterion, metric direction |
 | Model module path | `model.MLP`, `recipes.regression.model.MLP` | Importlib path for `net:` field |
 | net_config | `{nodes: 64, layers: 4}` | Architecture hyperparameters |
-| Data loader | existing `load_data()` or needs new one | Recipe scaffolding if needed |
+| Data loader | existing `load_data()` or needs new one | Must return `(train, val, test)`; recipe scaffolding if needed |
 | Device | `cuda:0` (default if available) | GPU index |
 
 ### Task Type Defaults
@@ -53,6 +54,7 @@ Before creating any files, confirm these with the user:
 | `criterion_config` | `{}` | `{}` |
 | `metric` (HPO) | `val_loss` | `val_loss` |
 | `direction` (HPO) | `minimize` | `minimize` |
+| `metrics` (logged val metrics) | `[mae, r2]` | `[accuracy]` |
 
 ---
 
@@ -68,7 +70,7 @@ Preflight runs 1 batch forward+backward and checks:
 - Import paths and device availability
 - Semantic validation (upper_bound >= total_steps, lr > 0, etc.)
 - Model/optimizer/scheduler/criterion instantiation
-- Data loading via the config's `data` field
+- Data loading via the config's `data` field (prints train/val/test sizes; WARN if the data function returns no test split)
 - Forward pass (output shape vs target shape)
 - Backward pass (gradient NaN/Inf detection, grad norm)
 - GPU memory estimate
@@ -100,7 +102,9 @@ Key rules:
 - `scheduler_config.total_steps: 150` — Fixed at full-training scale, NOT synced to HPO epochs.
 - `scheduler_config.upper_bound: 300` — Must be >= total_steps.
 - `scheduler_config.min_lr: 1.e-6` — Will be tuned by HPO.
-- `data: <module.load_data>` — Data loader function path (default: `util.load_data`)
+- `data: <module.load_data>` — Data loader function path (default: `util.load_data`). It must return `(train, val, test)`; val drives early stopping, pruning, and HPO selection, test is only for `evaluate` / `hpo-finalize`. If the user's loader returns `(train, val)`, tell them to add a test split.
+- `metrics: [mae, r2]` (regression) or `[accuracy]` (classification) — logged every epoch as `val_<name>`; logging only, not part of the config hash.
+- `training_config.restore_best_weights` — leave `false` for HPO (`objective: best` enables the best-epoch restore by itself); optional `true` in best.yaml to save the lowest-`val_loss` epoch as `model.pt`.
 
 Read `references/config_templates.md` for full annotated templates.
 
@@ -110,7 +114,8 @@ Key rules for SPlus + ExpHyperbolicLR combo:
 - **SPlus lr range: `[1.e-3, 1.e+0]` (log scale)** — SPlus has internal eigenvalue-based scaling. The effective lr is much smaller than the nominal value. NEVER use standard ranges like `[1e-5, 1e-2]`.
 - **HPO targets**: Only tune `layers`, `lr`, `min_lr`. Fix `nodes` (width) and `upper_bound`.
 - `trials: 50` default (adjust 30-100 based on search space size).
-- Pruner: `pruner.PFLPruner` (`target_epoch` defaults to run.yaml `epochs`; leave it unset). Use `objective: best` in the optimize config when early stopping is enabled.
+- Sampler: `optuna.samplers.TPESampler` with `kwargs: {multivariate: true, group: true, constant_liar: true}` (template default).
+- Pruner: `pruner.PFLPruner` with `n_startup_trials: 10`, `n_warmup_epochs: 5` (a hard minimum; 2–3 for a 10-epoch HPO), `top_k: 10`, `rank_rho_min: 0.8`. A trial is pruned only when it is worse than every top-k trial at the same epoch of the same seed, and only at epochs where, over at least `min_rank_trials` (5) completed trials, the Spearman correlation between that epoch's value and the final value is at least `rank_rho_min`. Do not size the warmup as 30% of epochs; the rank check decides when pruning is reliable (on real studies the ranking settled anywhere from epoch 2 to 10+). Leave `target_epoch` unset (it only sets the horizon of the reported `predicted_final_loss`, which is not used for pruning). With few trials (about 15), avoid small `n_startup_trials` / `top_k` such as 5 / 3. Use `objective: best` in the optimize config when early stopping is enabled.
 
 ### 2c: best.yaml (After HPO)
 
@@ -118,7 +123,7 @@ Created in Phase 4. Transformations from run.yaml:
 - `epochs` → full training count (typically 150, task-dependent)
 - `scheduler_config.total_steps` → match new epochs (e.g., 150)
 - `seeds` → expand to multi-seed list (e.g., `[58, 89, 231, 928, 814]`)
-- HPO-found params filled in from study results
+- HPO-found params filled in from the trial selected by `hpo-finalize` (fall back to `study.best_trial` only if finalization was skipped)
 - `project:` field updated (remove `_Opt` suffix if present)
 
 ---
@@ -156,11 +161,12 @@ pueue log -g <PROJECT_NAME>
 Read `references/hpo_extraction.md` for the full extraction procedure.
 
 Summary:
-1. Load Optuna study from `<PROJECT>_Opt.db`
-2. Get `study.best_trial.params`
-3. Map flattened param names back to YAML structure
-4. Copy run.yaml → best.yaml with overrides
-5. Update epochs, total_steps, seeds
+1. Run `hpo-report` (below); fix boundary warnings and read the caveats before trusting the best trial
+2. Run `hpo-finalize` to re-train the top-k trials on fresh seeds and select one on validation
+3. Load the selected trial's params from `<PROJECT>_Opt.db` (trial number = `selected_trial` in the finalize report)
+4. Map flattened param names back to YAML structure
+5. Copy run.yaml → best.yaml with overrides
+6. Update epochs, total_steps, seeds
 
 ### Quick analysis with hpo-report
 
@@ -181,9 +187,30 @@ python -m cli hpo-report --json
 The report includes:
 - Completion stats (completed/pruned/failed)
 - Best trial details (value, params, group_name)
-- Parameter importance (fANOVA-based)
-- Boundary warnings (suggests widening search space)
-- Top-K trials comparison table
+- Parameter importance (fANOVA-based; needs scikit-learn, otherwise a caveat shows the error)
+- Boundary warnings (suggests widening search space; the 5% margin is measured in log space for `log: true` parameters)
+- Top-K trials comparison table, with each trial's seed standard deviation (`n/a` for single-seed HPO)
+- Caveats (`notes` in JSON): importance unstable with fewer than 30 completed trials; best vs runner-up gap below 2 standard errors; the best value is optimistic
+
+### Fresh-seed finalization with hpo-finalize
+
+The study's best value is the minimum over many noisy trials on the same seeds and the same validation split, so it is optimistic (winner's curse), and the winner may just be the luckiest trial. Before writing best.yaml, re-check the top trials:
+
+```bash
+python -m cli hpo-finalize configs/<DIR>/<model>_run.yaml configs/<DIR>/<model>_opt.yaml \
+  --top-k 3 --n-seeds 5 --device cuda:0
+
+# JSON for agent parsing
+python -m cli hpo-finalize configs/<DIR>/<model>_run.yaml configs/<DIR>/<model>_opt.yaml --json
+```
+
+- Re-trains the top-k COMPLETE trials with seeds disjoint from the HPO seeds (deterministic from the optimize config's `seed`; `--seeds a,b,c` to set them, overlap with run.yaml seeds is an error) into project `<PROJECT>_Final`, group `<group>[t<trial>]`.
+- Ranks candidates by the fresh-seed validation mean and marks the selected one with `*`; use `selected_trial` for best.yaml.
+- Reports per candidate: HPO value, fresh val mean ± std, `optimism` (fresh val mean − HPO value; large positive = the HPO value was luck), test mean ± 95% CI (`no test split` if the loader returns only train/val).
+- Writes `runs/<PROJECT>_Final/finalize_<STUDY_NAME>.json`. Re-running skips completed seeds.
+- This is real training (top_k × n_seeds runs of run.yaml length); queue it with pueue like Phase 3.
+
+Do not pick among candidates by their test loss; select on val, report test.
 
 ---
 
@@ -195,11 +222,15 @@ python -m cli train configs/<DIR>/<model>_best.yaml --device cuda:0
 
 For long training, use pueue (same pattern as Phase 3).
 
-After training completes, verify:
+After training completes, verify and report:
 ```bash
 ls runs/<PROJECT>/                    # Check run directories
-python -m cli analyze --project <PROJECT>  # Analyze results
+python -m cli analyze --project <PROJECT>  # One seed: val loss + metrics
+python -m cli evaluate --project <PROJECT> --group <GROUP> --split test       # All seeds, held-out test
+python -m cli evaluate --project <PROJECT> --group <GROUP> --split test --json
 ```
+
+`evaluate` uses the group's `config.yaml` (criterion, `metrics`, data function), evaluates every seed's `model.pt`, and reports per-seed values plus `mean ± std` and the 95% t-interval half-width (`summary.<key>.ci95` in JSON). A seed without `model.pt` counts as `inf`. Report this test number, not the HPO value or the validation loss. Evaluate the test split once, for the already-selected configuration.
 
 ---
 
@@ -278,11 +309,11 @@ recipes/<task_name>/
 ├── __init__.py
 ├── config.yaml      # Standalone config for quick testing
 ├── model.py         # Model class with __init__(hparams, device)
-└── data.py          # load_data() returning (train_dataset, val_dataset)
+└── data.py          # load_data() returning (train_dataset, val_dataset, test_dataset)
 ```
 
 Model must follow the signature: `__init__(self, hparams: dict, device: str)`.
-Data loader must return `(train_dataset, val_dataset)` as PyTorch Dataset objects.
+Data loader must return `(train_dataset, val_dataset, test_dataset)` as PyTorch Dataset objects (`(train, val)` still runs, but leaves no held-out test split). Use the dataset's official test set if it has one; otherwise split with `random_split(ds, [train, val, test], generator=...)`.
 
 ---
 
@@ -297,3 +328,5 @@ Before running training, verify:
 - [ ] `project:` field matches directory naming convention
 - [ ] Config directory exists: `configs/<DIR>/`
 - [ ] After HPO: `python -m cli hpo-report` shows no boundary warnings
+- [ ] After HPO: `python -m cli hpo-finalize` run; best.yaml uses its `selected_trial`
+- [ ] After final training: `python -m cli evaluate --split test` reported (mean ± 95% CI)

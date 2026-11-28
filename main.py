@@ -28,8 +28,8 @@ def main():
     if args.device:
         base_config = base_config.with_overrides(device=args.device)
 
-    # Load data
-    ds_train, ds_val = base_config.load_data()
+    # Load data (the test split, if any, is only used by evaluate / hpo-finalize)
+    ds_train, ds_val, _ = base_config.load_splits()
     dl_train, dl_val = build_dataloaders(base_config, ds_train, ds_val)
 
     # Run
@@ -44,12 +44,9 @@ def main():
 
         def objective(trial, base_config, optimize_config, dl_train, dl_val):
             params = optimize_config.suggest_params(trial)
-
-            overrides = {"project": f"{base_config.project}_Opt"}
-            for category, category_params in params.items():
-                overrides[category] = category_params
-
-            run_config = base_config.with_overrides(**overrides)
+            run_config = optimize_config.trial_run_config(
+                base_config, params, project=f"{base_config.project}_Opt",
+            )
             group_name = run_config.gen_group_name()
             group_name += f"[{trial.number}]"
 

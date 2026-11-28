@@ -41,17 +41,17 @@ Phase 1: Config Creation      → Chapter 2
 Phase 2: Pre-flight Check     → Chapter 1
 Phase 3: Training              → Chapter 1, 3
 Phase 4: HPO with Optuna      → Chapter 4
-Phase 5: HPO Analysis          → Chapter 4
+Phase 5: HPO Analysis          → Chapter 4 (hpo-report, hpo-finalize)
 Phase 6: Final Training        → Chapter 1
-Phase 7: Analysis              → Chapter 1
+Phase 7: Analysis              → Chapter 1 (analyze, evaluate on the test split)
 ```
 
 ## Chapters
 
 1. **[The Full Pipeline](01_pipeline.html)** — End-to-end walkthrough from config to analysis
 2. **[Configuration Deep Dive](02_config.html)** — RunConfig, OptimizeConfig, data loading, validation tiers
-3. **[Callback System](03_callbacks.html)** — 12 built-in callbacks, priority ordering, writing your own
-4. **[Hyperparameter Optimization](04_hpo.html)** — Search spaces, PFL pruner, hpo-report, extracting best params
+3. **[Callback System](03_callbacks.html)** — 13 built-in callbacks, priority ordering, writing your own
+4. **[Hyperparameter Optimization](04_hpo.html)** — Search spaces, PFL pruner, hpo-report, fresh-seed finalization, extracting best params
 5. **[Customization Guide](05_customization.html)** — Custom models, data loaders, loss functions, metrics
 
 ## Quick Reference
@@ -63,5 +63,7 @@ python -m cli preview <config>    # Show model architecture
 python -m cli train <config>      # Train
 python -m cli monitor --list      # Interactive TUI monitor for past runs
 python -m cli hpo-report          # Analyze HPO results
-python -m cli analyze             # Analyze trained model
+python -m cli hpo-finalize <config> <opt-config>   # Re-train top trials on fresh seeds, report test
+python -m cli analyze             # Analyze trained model (one seed, val split)
+python -m cli evaluate --split test   # All seeds of a group on the held-out test split
 ```

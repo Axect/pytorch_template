@@ -13,7 +13,9 @@ from callbacks import (
     NaNDetectionCallback, CheckpointCallback,
     GradientMonitorCallback, OverfitDetectionCallback,
     CSVLoggingCallback, TUILoggingCallback, LatestModelCallback,
+    BestWeightsCallback,
 )
+from metrics import MetricRegistry
 from checkpoint import (
     CheckpointManager, SeedManifest, find_resume_checkpoint, load_checkpoint,
     atomic_torch_save,
@@ -29,7 +31,15 @@ import warnings
 from math import pi
 
 
-def load_data(n=10000, split_ratio=0.8, seed=42):
+def load_data(n=10000, split_ratio=0.8, seed=42, test_ratio=0.1):
+    """Synthetic regression data split into (train, val, test).
+
+    ``split_ratio`` of the samples train, ``test_ratio`` are held out as a test
+    set that is only used for the final evaluation (``cli evaluate --split
+    test``, ``cli hpo-finalize``), and the rest validate (early stopping,
+    checkpoints, pruning, HPO selection). The train subset is the same as the
+    former two-way split with the same ``split_ratio`` and ``seed``.
+    """
     # Fix random seed for reproducibility
     torch.manual_seed(seed)
 
@@ -51,14 +61,15 @@ def load_data(n=10000, split_ratio=0.8, seed=42):
     full_dataset = TensorDataset(x, y)
 
     train_size = int(n * split_ratio)
-    val_size = n - train_size
+    test_size = int(n * test_ratio)
+    val_size = n - train_size - test_size
 
     generator = torch.Generator().manual_seed(seed)
-    train_dataset, val_dataset = random_split(
-        full_dataset, [train_size, val_size], generator=generator
+    train_dataset, val_dataset, test_dataset = random_split(
+        full_dataset, [train_size, val_size, test_size], generator=generator
     )
 
-    return train_dataset, val_dataset
+    return train_dataset, val_dataset, test_dataset
 
 
 def _seed_worker(worker_id: int):
@@ -183,70 +194,84 @@ def set_seed(seed: int):
 
 
 
-def predict_final_loss(losses, max_epochs):
-    """Predict the final validation loss using shifted exponential decay.
+_PFL_MIN_POINTS = 10
 
-    Fits L(t) = a * exp(-b * t) + c to EMA-smoothed losses, where t is the
-    0-based epoch index of ``losses``. Returns the predicted raw loss value
-    at the last epoch of a ``max_epochs``-long run (t = max_epochs - 1).
-    Works with positive and negative losses.
+
+def _exp_fit(b: float, s: np.ndarray, y: np.ndarray):
+    """Least-squares ``y ≈ a * exp(-b * s) + c`` for a fixed rate ``b``.
+
+    For fixed ``b`` the model is linear in ``(a, c)``, so they have a closed
+    form. Returns ``(sse, a, c)``; ``sse = inf`` when the basis is degenerate.
     """
-    n = len(losses)
-    if n < 10:
-        return float(losses[-1])
+    e = np.exp(-b * s)
+    e_mean, y_mean = e.mean(), y.mean()
+    de = e - e_mean
+    var = float(de @ de)
+    if not np.isfinite(var) or var <= 0.0:
+        return np.inf, 0.0, y_mean
+    a = float(de @ (y - y_mean)) / var
+    c = y_mean - a * e_mean
+    r = y - (a * e + c)
+    return float(r @ r), a, c
 
-    y = np.array(losses, dtype=np.float64)
 
-    # EMA smoothing — adaptive span
-    span = min(n // 3, 20)
-    alpha = 2.0 / (span + 1)
-    ema = np.empty(n)
-    ema[0] = y[0]
-    for i in range(1, n):
-        ema[i] = alpha * y[i] + (1 - alpha) * ema[i - 1]
+def predict_final_loss(losses, max_epochs):
+    """Predict the loss at the last epoch of a ``max_epochs``-long run.
 
-    # Three equally-spaced anchor points from smoothed curve
-    i1, i2, i3 = n // 3, 2 * n // 3, n - 1
-    y1, y2, y3 = ema[i1], ema[i2], ema[i3]
+    Fits ``L(t) = a * exp(-b * t) + c`` by least squares to the tail of the
+    raw curve (the last ``max(10, ceil(2n/3))`` epochs; ``t`` is the 0-based
+    epoch index) and evaluates it at ``t = max_epochs - 1``. For each rate
+    ``b`` the fit is linear in ``(a, c)``; ``b`` is found by a log-spaced grid
+    search refined with golden-section search. The early transient is
+    excluded because it rarely follows the same exponential as the tail, and
+    ``b >= 1 / max_epochs`` (time constant at most one run length) keeps a
+    noisy, nearly linear tail from being extrapolated over the whole horizon.
 
-    d12 = y1 - y2
-    d23 = y2 - y3
+    Works for decreasing and increasing (overfitting) curves and for negative
+    losses. A noise-free exponential tail with ``b >= 1 / max_epochs`` is
+    recovered exactly. Returns the last value for fewer than 10 points or
+    non-finite inputs.
+    """
+    y_all = np.asarray(losses, dtype=np.float64)
+    n = len(y_all)
+    if n < _PFL_MIN_POINTS or not np.all(np.isfinite(y_all)):
+        return float(y_all[-1])
 
-    # Need both differences nonzero and same sign (monotonic decay or increase)
-    if abs(d12) < 1e-15 or abs(d23) < 1e-15:
-        return float(ema[-1])
+    w = min(n, max(_PFL_MIN_POINTS, -(-2 * n // 3)))
+    t0 = n - w
+    y = y_all[t0:]
+    s = np.arange(w, dtype=np.float64)          # t - t0
+    s_final = float(max(max_epochs - 1, n - 1) - t0)
 
-    r = d23 / d12
+    b_min = 1.0 / max(max_epochs, n)
+    b_max = 2.0                                 # half-epoch time constant
+    grid = np.geomspace(b_min, b_max, 48)
+    sse = np.array([_exp_fit(b, s, y)[0] for b in grid])
+    if not np.any(np.isfinite(sse)):
+        return float(y[-1])
+    k = int(np.nanargmin(sse))
 
-    if r <= 0 or r >= 1:
-        # Non-convergent: loss increasing, oscillating, or accelerating
-        # Use damped linear extrapolation from recent trend
-        window = min(10, n - 1)
-        recent_rate = (ema[-1] - ema[-1 - window]) / window
-        remaining = max(max_epochs - n, 0)
-        predicted = ema[-1] + recent_rate * remaining * 0.5
-        return float(predicted) if np.isfinite(predicted) else float(ema[-1])
+    # Golden-section refinement of log(b) between the neighbouring grid points.
+    lo = np.log(grid[max(k - 1, 0)])
+    hi = np.log(grid[min(k + 1, len(grid) - 1)])
+    g = (np.sqrt(5.0) - 1.0) / 2.0
+    x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+    f1, f2 = _exp_fit(np.exp(x1), s, y)[0], _exp_fit(np.exp(x2), s, y)[0]
+    for _ in range(40):
+        if f1 <= f2:
+            hi, x2, f2 = x2, x1, f1
+            x1 = hi - g * (hi - lo)
+            f1 = _exp_fit(np.exp(x1), s, y)[0]
+        else:
+            lo, x1, f1 = x1, x2, f2
+            x2 = lo + g * (hi - lo)
+            f2 = _exp_fit(np.exp(x2), s, y)[0]
+    candidates = [(sse[k], grid[k]), (f1, np.exp(x1)), (f2, np.exp(x2))]
+    _, b = min(candidates, key=lambda p: p[0])
 
-    # Convergent decay: fit L(t) = a * exp(-b * t) + c
-    d = float(i2 - i1)
-    b = -np.log(r) / d
-    t1 = float(i1)
-    t2 = float(i2)
-
-    denom = np.exp(-b * t1) - np.exp(-b * t2)
-    if abs(denom) < 1e-30:
-        return float(ema[-1])
-
-    a = d12 / denom
-    c = y1 - a * np.exp(-b * t1)
-
-    t_final = float(max_epochs - 1)  # 0-based index of the final epoch
-    predicted = a * np.exp(-b * t_final) + c
-
-    if np.isfinite(predicted):
-        return float(predicted)
-
-    return float(ema[-1])
+    _, a, c = _exp_fit(b, s, y)
+    predicted = a * np.exp(-b * s_final) + c
+    return float(predicted) if np.isfinite(predicted) else float(y[-1])
 
 
 _AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
@@ -288,6 +313,7 @@ class Trainer:
         grad_accum_steps: int = 1,
         amp: str = "none",
         scaler=None,
+        metrics=None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -306,6 +332,9 @@ class Trainer:
         self._loss_prediction = None
         self._max_grad_norm: float | None = None
         self._overfit_gap_ratio: float | None = None
+        # Optional metrics.MetricRegistry evaluated on the whole validation set.
+        self.metrics = metrics
+        self.last_val_metrics: dict[str, float] = {}
 
     def step(self, x):
         return self.model(x)
@@ -406,6 +435,8 @@ class Trainer:
         val_loss = torch.zeros((), dtype=torch.float64, device=self.device)
         total_size = 0
         non_blocking = torch.device(self.device).type == "cuda"
+        collect = self.metrics is not None and bool(self.metrics.metrics)
+        preds, targets = [], []
         with torch.inference_mode():
             for x, y in tqdm(dl_val, desc="Validation", leave=False):
                 x = x.to(self.device, non_blocking=non_blocking)
@@ -415,8 +446,18 @@ class Trainer:
                     loss = self.criterion(y_pred, y)
                 val_loss += loss.detach().double() * x.shape[0]
                 total_size += x.shape[0]
+                if collect:
+                    preds.append(y_pred.detach().float())
+                    targets.append(y)
         val_loss = val_loss.item() / total_size
-        self.callbacks.fire("on_val_end", trainer=self, epoch=epoch, val_loss=val_loss, metrics={})
+        # Logged as val_<name> next to val_loss (metrics.csv, W&B).
+        self.last_val_metrics = (
+            {f"val_{k}": v for k, v in
+             self.metrics.compute(torch.cat(preds), torch.cat(targets)).items()}
+            if collect else {}
+        )
+        self.callbacks.fire("on_val_end", trainer=self, epoch=epoch, val_loss=val_loss,
+                            metrics=dict(self.last_val_metrics))
         return val_loss
 
     def train(self, dl_train, dl_val, epochs, start_epoch: int = 0):
@@ -439,7 +480,7 @@ class Trainer:
 
             self.callbacks.fire(
                 "on_epoch_end", trainer=self, epoch=epoch,
-                train_loss=train_loss, val_loss=val_loss, metrics={},
+                train_loss=train_loss, val_loss=val_loss, metrics=dict(self.last_val_metrics),
             )
 
             # Check callback signals
@@ -460,6 +501,75 @@ class Trainer:
 
         self.callbacks.fire("on_train_end", trainer=self)
         return val_loss
+
+
+def evaluate_model(model, dataset, criterion, device="cpu", batch_size=256,
+                   metric_names=None) -> dict:
+    """Evaluate ``model`` on a whole dataset.
+
+    Returns ``{"loss": ..., "n": ..., <metric>: ...}``. ``loss`` is the
+    criterion averaged per sample (batch means weighted by batch size, so a
+    smaller last batch is not over-weighted) and matches ``val_epoch``;
+    metrics are computed once on the concatenated predictions.
+    """
+    from torch.utils.data import DataLoader
+    from metrics import MetricRegistry
+    registry = MetricRegistry(metric_names or [])
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    model.eval()
+    total = torch.zeros((), dtype=torch.float64, device=device)
+    n = 0
+    preds, targets = [], []
+    with torch.inference_mode():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            y_pred = model(x)
+            total += criterion(y_pred, y).detach().double() * x.shape[0]
+            n += x.shape[0]
+            if registry.metrics:
+                preds.append(y_pred.float())
+                targets.append(y)
+    if n == 0:
+        raise ValueError("evaluate_model: empty dataset")
+    out = {"loss": total.item() / n, "n": n}
+    if registry.metrics:
+        out.update(registry.compute(torch.cat(preds), torch.cat(targets)))
+    return out
+
+
+# Two-sided 95% Student-t critical values by degrees of freedom.
+_T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 12: 2.179, 15: 2.131, 20: 2.086,
+        25: 2.060, 30: 2.042, 40: 2.021, 60: 2.000, 120: 1.980}
+
+
+def _t95(df: int) -> float:
+    """Conservative 95% t critical value (next tabulated df at or below)."""
+    if df >= 120:
+        return 1.96 if df > 1000 else _T95[120]
+    return _T95[max(k for k in _T95 if k <= df)]
+
+
+def summarize(values) -> dict:
+    """Mean, sample std and 95% t-interval half-width over seeds.
+
+    Non-finite values (diverged seeds) make the mean ``inf``; ``n_finite``
+    reports how many seeds are usable.
+    """
+    vals = [float(v) for v in values]
+    finite = [v for v in vals if math.isfinite(v)]
+    n = len(vals)
+    if n == 0:
+        return {"n": 0, "n_finite": 0, "mean": math.nan, "std": math.nan, "ci95": math.nan}
+    if len(finite) < n:
+        return {"n": n, "n_finite": len(finite), "mean": math.inf, "std": math.nan,
+                "ci95": math.nan}
+    mean = sum(vals) / n
+    if n < 2:
+        return {"n": n, "n_finite": n, "mean": mean, "std": math.nan, "ci95": math.nan}
+    std = math.sqrt(sum((v - mean) ** 2 for v in vals) / (n - 1))
+    return {"n": n, "n_finite": n, "mean": mean, "std": std,
+            "ci95": _t95(n - 1) * std / math.sqrt(n)}
 
 
 OBJECTIVES = ("final", "best")
@@ -653,6 +763,15 @@ def run(
                 checkpoint_manager=ckpt_manager,
             ))
 
+            # model.pt from the best epoch: explicit option, or implied by the
+            # "best" objective so the saved model matches the reported value.
+            use_best = tc.restore_best_weights or objective == "best"
+            best_path = f"{run_path}/best_weights.pt"
+            if use_best:
+                callbacks_list.append(BestWeightsCallback(
+                    best_path, resume=resumed_ckpt is not None,
+                ))
+
             callback_runner = CallbackRunner(callbacks_list)
 
             if tc.compile:
@@ -670,6 +789,7 @@ def run(
                 grad_accum_steps=tc.grad_accum_steps,
                 amp=tc.amp,
                 scaler=scaler,
+                metrics=MetricRegistry(run_config.metrics) if run_config.metrics else None,
             )
 
             start_time = time.time()
@@ -689,19 +809,28 @@ def run(
             ):
                 val_loss = float(resumed_ckpt["val_loss"])
 
-            # Save model & configs. If training diverged (non-finite loss),
-            # the in-memory weights may be corrupt: save the last finite
-            # epoch from latest_model.pt instead (it skips non-finite epochs).
+            # Save model & configs. With best-weights restore, model.pt holds
+            # the lowest-val_loss epoch. Otherwise, if training diverged
+            # (non-finite loss), the in-memory weights may be corrupt: save the
+            # last finite epoch from latest_model.pt (it skips non-finite epochs).
             diverged = math.isinf(val_loss) or math.isnan(val_loss)
             latest_path = f"{run_path}/latest_model.pt"
-            if diverged and os.path.exists(latest_path):
+            if use_best and os.path.exists(best_path):
+                best = torch.load(best_path, map_location=device, weights_only=False)
+                model.load_state_dict(best["model_state_dict"])
+                tqdm.write(
+                    f"Seed {seed}: model.pt holds the best epoch ({best['epoch']}, "
+                    f"val_loss={best['val_loss']:.6g})"
+                )
+            elif diverged and os.path.exists(latest_path):
                 good = torch.load(latest_path, map_location=device, weights_only=False)
                 model.load_state_dict(good["model_state_dict"])
                 tqdm.write(
                     f"Seed {seed} diverged; model.pt holds the last finite "
                     f"epoch ({good['epoch']})"
                 )
-            if not diverged or os.path.exists(latest_path):
+            if (not diverged or os.path.exists(latest_path)
+                    or (use_best and os.path.exists(best_path))):
                 atomic_torch_save(model.state_dict(), f"{run_path}/model.pt")
             else:
                 tqdm.write(
@@ -764,6 +893,132 @@ def run(
     if objective == "best":
         return manifest.get_mean("best_val_loss")
     return manifest.get_mean("val_loss")
+
+
+SPLITS = ("train", "val", "test")
+
+
+def evaluate_group(project, group_name, split="test", device="cpu", seeds=None,
+                   splits=None) -> dict:
+    """Evaluate every seed's ``model.pt`` of a run group on one data split.
+
+    Uses the group's own ``config.yaml`` (criterion, metrics, data function).
+    ``splits`` may pass pre-loaded ``(train, val, test)`` datasets to avoid
+    reloading data for many groups. Returns per-seed results and a
+    mean / std / 95% CI summary of the loss and each metric.
+    """
+    if split not in SPLITS:
+        raise ValueError(f"split must be one of {SPLITS}, got '{split}'")
+    config = RunConfig.from_yaml(f"runs/{project}/{group_name}/config.yaml")
+    datasets = dict(zip(SPLITS, splits if splits is not None else config.load_splits()))
+    dataset = datasets[split]
+    if dataset is None:
+        raise ValueError(
+            f"data function '{config.data}' returns no test split; return "
+            "(train, val, test) to evaluate on held-out data"
+        )
+    criterion = config.create_criterion()
+    per_seed = {}
+    for seed in (seeds if seeds is not None else config.seeds):
+        if not os.path.exists(f"runs/{project}/{group_name}/{seed}/model.pt"):
+            per_seed[str(seed)] = None  # diverged before any finite epoch
+            continue
+        model, _ = load_model(project, group_name, seed)
+        per_seed[str(seed)] = evaluate_model(
+            model.to(device), dataset, criterion, device=device,
+            batch_size=config.batch_size, metric_names=config.metrics,
+        )
+    results = list(per_seed.values())
+    present = next((r for r in results if r is not None), {})
+    keys = ["loss"] + [m for m in present if m not in ("loss", "n")]
+    # A seed without model.pt counts as inf (diverged), like run()'s objective.
+    summary = {
+        key: summarize([r[key] if r is not None else math.inf for r in results])
+        for key in keys
+    }
+    return {"project": project, "group": group_name, "split": split,
+            "n_samples": len(dataset), "seeds": per_seed, "summary": summary}
+
+
+def fresh_seeds(n: int, exclude, salt: int) -> list[int]:
+    """``n`` deterministic seeds derived from ``salt`` and disjoint from ``exclude``."""
+    rng = random.Random(1_000_003 * (int(salt) + 1))
+    excluded = set(int(s) for s in exclude)
+    out = []
+    while len(out) < n:
+        s = rng.randrange(1, 2**31 - 1)
+        if s not in excluded and s not in out:
+            out.append(s)
+    return out
+
+
+def finalize_study(base_config: RunConfig, opt_config, study, top_k: int = 3,
+                   seeds=None, n_seeds: int = 5, device=None, out_path=None) -> dict:
+    """Re-train the top-k HPO trials on fresh seeds and evaluate them.
+
+    The study's best value is the minimum over many noisy trials evaluated on
+    the same seeds and the same validation split, so it is optimistically
+    biased (winner's curse). This re-trains each of the ``top_k`` completed
+    trials with seeds the study never used (project ``<project>_Final``),
+    ranks them by the fresh-seed validation loss, and reports the held-out
+    test loss (and metrics) of every candidate with mean / std / 95% CI.
+    Select on ``val``; ``test`` is the unbiased estimate of the selected one.
+
+    Re-running resumes: seeds already completed in ``<project>_Final`` are
+    skipped. The report is written to ``out_path`` (default
+    ``runs/<project>_Final/finalize_<study>.json``).
+    """
+    import json
+    if opt_config.direction != "minimize":
+        raise ValueError("finalize_study ranks by validation loss; direction must be minimize")
+    complete = [
+        t for t in study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
+        if t.value is not None and math.isfinite(t.value)
+    ]
+    if not complete:
+        raise ValueError(f"study '{study.study_name}' has no finite COMPLETE trials")
+    ranked = sorted(complete, key=lambda t: t.value)[:top_k]
+    seeds = list(seeds) if seeds else fresh_seeds(n_seeds, base_config.seeds, opt_config.seed)
+    overlap = set(seeds) & set(base_config.seeds)
+    if overlap:
+        raise ValueError(f"finalize seeds must be fresh; {sorted(overlap)} were used in the study")
+
+    project = f"{base_config.project}_Final"
+    splits = base_config.load_splits()
+    dl_train, dl_val = build_dataloaders(base_config, splits[0], splits[1])
+    eval_device = device or base_config.device
+
+    candidates = []
+    for t in ranked:
+        cfg = opt_config.trial_run_config(base_config, opt_config.params_of(t), project)
+        cfg = cfg.with_overrides(seeds=seeds, **({"device": device} if device else {}))
+        group = f"{cfg.gen_group_name()}[t{t.number}]"
+        run(cfg, dl_train, dl_val, group_name=group, objective=opt_config.objective)
+        entry = {
+            "trial": t.number, "hpo_value": t.value, "params": t.params, "group": group,
+            "val": evaluate_group(project, group, "val", eval_device, seeds, splits),
+            "test": (evaluate_group(project, group, "test", eval_device, seeds, splits)
+                     if splits[2] is not None else None),
+        }
+        entry["val_mean"] = entry["val"]["summary"]["loss"]["mean"]
+        entry["optimism"] = entry["val_mean"] - t.value  # > 0: HPO value was optimistic
+        candidates.append(entry)
+
+    selected = min(candidates, key=lambda e: e["val_mean"])
+    report = {
+        "study": study.study_name, "project": project, "objective": opt_config.objective,
+        "seeds": seeds, "hpo_seeds": list(base_config.seeds),
+        "has_test_split": splits[2] is not None,
+        "selected_trial": selected["trial"],
+        "selected_test": selected["test"]["summary"] if selected["test"] else None,
+        "candidates": candidates,
+    }
+    out_path = out_path or f"runs/{project}/finalize_{study.study_name}.json"
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w") as f:
+        json.dump(report, f, indent=2, default=str)
+    report["path"] = out_path
+    return report
 
 
 # ┌──────────────────────────────────────────────────────────┐

@@ -66,9 +66,12 @@ checkpoint_config:
 
 # ── Data Loader ──
 data: util.load_data              # importlib path to a load_data() function
+
+# ── Validation Metrics (optional) ──
+metrics: [mae, r2]                # logged every epoch as val_mae, val_r2
 ```
 
-Change datasets by changing the `data:` field — one line. The function must return `(train_dataset, val_dataset)` as PyTorch Dataset objects.
+Change datasets by changing the `data:` field — one line. The function returns `(train_dataset, val_dataset, test_dataset)` as PyTorch Dataset objects. The validation split drives early stopping, checkpoints, pruning, and HPO selection; the test split is touched only at the end, by `evaluate` and `hpo-finalize`. A function returning only `(train_dataset, val_dataset)` still works, but then no split is left for an unbiased final estimate.
 
 Config files live under `configs/<MAIN_CONTRIBUTION>_v<VERSION>/`:
 
@@ -101,7 +104,7 @@ The output is a table of checks:
 │ Device availability          │ PASS   │ cuda:0                         │
 │ Semantic validation          │ PASS   │ upper_bound >= total_steps     │
 │ Model instantiation          │ PASS   │ MLP: 12,481 parameters         │
-│ Data loading                 │ PASS   │ train=8000, val=2000           │
+│ Data loading                 │ PASS   │ train=8000, val=1000, test=1000│
 │ Forward pass                 │ PASS   │ output (256, 1) vs target (256,│
 │ Backward pass                │ PASS   │ grad_norm=0.0234               │
 │ GPU memory estimate          │ PASS   │ ~47 MB                         │
@@ -109,7 +112,7 @@ The output is a table of checks:
 All pre-flight checks passed.
 ```
 
-Fix every FAIL and investigate every WARN before proceeding. Use `--json` for machine-readable output when scripting or using agent tools.
+Fix every FAIL and investigate every WARN before proceeding. If the data function returns no test split, preflight shows a WARN for it. Use `--json` for machine-readable output when scripting or using agent tools.
 
 Also available before preflight:
 
@@ -129,13 +132,15 @@ python -m cli train configs/SolarFlux_v0.3/fluxnet_run.yaml --device cuda:0
 What happens when you run this:
 
 1. The config is loaded and validated.
-2. `load_data()` is called via the `data:` field — returns train and val datasets.
+2. `load_data()` is called via the `data:` field — returns train, val, and (optionally) test datasets. Training only sees train and val.
 3. For each seed in `seeds`, a complete training run executes:
    - Model, optimizer, scheduler, criterion are instantiated.
    - All active callbacks are attached (see Chapter 3).
    - The training loop runs for `epochs` epochs.
    - Results are saved to `runs/<project>/<group_name>/<seed>/`.
-4. W&B logs `train_loss`, `val_loss`, `lr`, `max_grad_norm`, and `overfit_gap_ratio` every epoch.
+4. W&B and `metrics.csv` record `train_loss`, `val_loss`, `lr`, `max_grad_norm`, and `overfit_gap_ratio` every epoch, plus one `val_<name>` column per entry in `metrics:` (computed once on the whole validation set).
+
+By default `model.pt` holds the weights of the last epoch. Set `training_config.restore_best_weights: true` to save the lowest-`val_loss` epoch instead (HPO with `objective: best` does this automatically, so the saved model is the one the reported value belongs to).
 
 Two diagnostic callbacks run automatically during every training session:
 
@@ -167,13 +172,18 @@ direction: minimize
 
 sampler:
   name: optuna.samplers.TPESampler
+  kwargs:
+    multivariate: true      # model parameter interactions (e.g. lr x scheduler)
+    group: true             # needed with multivariate for conditional spaces
+    constant_liar: true     # parallel workers: avoid proposing the same point
 
 pruner:
   name: pruner.PFLPruner
   kwargs:
     n_startup_trials: 10
-    n_warmup_epochs: 5
+    n_warmup_epochs: 2      # hard minimum; the rank check decides when pruning is reliable
     top_k: 10
+    rank_rho_min: 0.8       # prune only at epochs whose ranking predicts the final one
     # target_epoch: defaults to run.yaml epochs
 
 search_space:
@@ -206,7 +216,7 @@ python -m cli train configs/SolarFlux_v0.3/fluxnet_run.yaml \
 
 Key insight: With SPlus + ExpHyperbolicLR, **10 epochs is enough for HPO**. The scheduler is epoch-insensitive — the lr curve shape is set by `upper_bound / total_steps`, so 10 epochs of a 150-step schedule gives a reliable training signal. Trial ordering is preserved when you later train for 150 epochs. You do not need to retune.
 
-The PFLPruner stops unpromising trials early by predicting their final loss from the first few epochs. This can cut HPO wall time by 30-60%.
+The PFLPruner stops a trial when it is worse, at the same epoch of the same seed, than every one of the top-k completed trials. It only prunes at epochs where, over the completed trials, the ranking at that epoch has a Spearman correlation of at least `rank_rho_min` with the final ranking, so it adapts to how early a problem's ranking settles. See [Chapter 4: PFL Pruner](04_hpo.html#pfl-pruner).
 
 While HPO runs, you can monitor progress in real time with the TUI's `--hpo` mode:
 
@@ -243,16 +253,30 @@ The report shows:
 1. **Completion stats** — How many trials completed, were pruned, or failed.
 2. **Best trial** — The winning parameter set and its validation loss.
 3. **Parameter importance** — fANOVA-based ranking of which hyperparameters matter most.
-4. **Boundary warnings** — If your best parameter sits at the edge of its search range, you need to widen that range and re-run.
-5. **Top-K trials** — A table of the best trials for comparison.
+4. **Boundary warnings** — If your best parameter sits at the edge of its search range (within 5% of it, measured in log space for `log: true` parameters), you need to widen that range and re-run.
+5. **Top-K trials** — A table of the best trials for comparison, with each trial's seed-to-seed standard deviation.
+6. **Caveats** — Unstable importance (fewer than 30 completed trials), a best-vs-runner-up gap under 2 standard errors, and a reminder that the best value is optimistic.
 
 The boundary warning is the most important check. If the best `lr` is `1.0` (the top of the range `[1e-3, 1e+0]`), the true optimum is outside your search space. Widen the range, change the study name in `opt.yaml` to avoid conflicts with the previous run, and re-run HPO.
+
+### Re-check the top trials on fresh seeds
+
+The study's best value is the minimum over many noisy trials that all used the same seeds and the same validation split. Some of that minimum is luck, so the value is optimistic and the "best" trial may only be the luckiest one (the winner's curse). `hpo-finalize` gives each of the top candidates an independent estimate:
+
+```bash
+python -m cli hpo-finalize \
+  configs/SolarFlux_v0.3/fluxnet_run.yaml \
+  configs/SolarFlux_v0.3/fluxnet_opt.yaml \
+  --top-k 3 --n-seeds 5 --device cuda:0
+```
+
+It re-trains the top-k completed trials with seeds the study never used (project `SolarFlux_v0.3_FluxNet_Final`, group `<group>[t<trial>]`), ranks them by the fresh-seed validation loss, and evaluates each on the test split. The table shows the HPO value, the fresh validation mean ± std, the `optimism` (fresh val mean − HPO value; positive means the HPO value was optimistic), and the test loss ± 95% CI. The selected trial is marked with `*`, and the full report is written to `runs/SolarFlux_v0.3_FluxNet_Final/finalize_FluxNet_TPE.json`. Re-running resumes: seeds already completed are skipped. Build `best.yaml` from the selected trial.
 
 ---
 
 ## Phase 6: Final Training
 
-Create `best.yaml` by copying `run.yaml` and applying the HPO results. The key differences:
+Create `best.yaml` by copying `run.yaml` and applying the parameters of the trial selected by `hpo-finalize` (or the HPO best trial if you skipped it). The key differences:
 
 ```yaml
 # From run.yaml → best.yaml
@@ -303,10 +327,13 @@ After training completes, check the run directories and analyze results:
 
 ```bash
 ls runs/SolarFlux_v0.3_FluxNet/     # One subdirectory per group name
-python -m cli analyze               # Interactive model loading and evaluation
+python -m cli analyze               # One seed: validation loss + metrics
+python -m cli evaluate --project SolarFlux_v0.3_FluxNet --split test   # All seeds, held-out test
 ```
 
-The `analyze` command guides you through selecting a project, group, and seed interactively, then loads the saved model and evaluates it on the validation set.
+The `analyze` command guides you through selecting a project, group, and seed interactively, then evaluates the saved model on the validation set with the config's criterion and `metrics`.
+
+The `evaluate` command evaluates **every seed** of a group (selected interactively when `--group` is omitted) on one split, `test` by default. It prints per-seed loss and metrics and a `mean ± std` row with the 95% t-interval half-width; a seed without `model.pt` (diverged) counts as `inf`. This is the number to report. Use the test split once, for the configuration you already selected on validation; choosing between models by their test loss makes it optimistic again. `--json` gives machine-readable output.
 
 The `runs/` directory structure after training:
 
@@ -316,7 +343,8 @@ runs/
     └── MLP_n_64_l_5_SPlus_lr_3.42e-01.../
         ├── config.yaml              # Exact config used for this group
         ├── 58/
-        │   └── model.pt             # Trained weights for seed 58
+        │   ├── model.pt             # Trained weights for seed 58
+        │   └── best_weights.pt      # Lowest-val_loss weights (restore_best_weights / objective: best)
         ├── 89/
         │   └── model.pt
         └── ...
