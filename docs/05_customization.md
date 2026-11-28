@@ -197,11 +197,14 @@ from metrics import Metric
 class MAPEMetric(Metric):
     """Mean Absolute Percentage Error."""
     name = "mape"
+    greater_is_better = False   # direction for monitors and HPO (default False)
 
     def __call__(self, y_pred: torch.Tensor, y_true: torch.Tensor) -> float:
         eps = 1e-8
         return ((y_pred - y_true).abs() / (y_true.abs() + eps)).mean().item() * 100.0
 ```
+
+`greater_is_better` tells every monitor which direction is an improvement: early stopping, `best.pt`, `restore_best_weights`, the HPO objective, and the pruner. With `metrics: [recipes.my_task.metrics.MAPEMetric]` you can set `monitor: val_mape` (with `mode: min`) or use `metric: val_mape` in the optimize config (with `direction: minimize`). For a score that should be maximized, set `greater_is_better = True`; the configs must then use `mode: max` / `direction: maximize`. A contradicting `mode` fails when the run config is loaded, a contradicting `direction` when `run()` starts, both with `ValueError`.
 
 The registry can also be built directly, for example in a custom analysis script:
 

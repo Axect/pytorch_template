@@ -29,11 +29,12 @@ python -m cli hpo-finalize configs/<DIR>/<model>_run.yaml configs/<DIR>/<model>_
   --top-k 3 --n-seeds 5 --device cuda:0 --json
 ```
 
-This re-trains the top-3 COMPLETE trials on 5 seeds disjoint from the HPO seeds (project `<PROJECT>_Final`), ranks them by the fresh-seed validation mean, and evaluates each on the test split. It writes `runs/<PROJECT>_Final/finalize_<STUDY_NAME>.json` with:
+This re-trains the top-3 COMPLETE trials on 5 seeds disjoint from the HPO seeds (project `<PROJECT>_Final`), scores them on validation with the study's `metric`, `direction` and `seed_aggregate`, selects the best, and evaluates only that trial on the test split (`--cv-folds K` scores with K-fold cross-validation over train+val instead). It writes `runs/<PROJECT>_Final/finalize_<STUDY_NAME>.json` with:
 
-- `selected_trial` — trial number to use for `best.yaml` (lowest fresh-seed val mean)
-- `selected_test` — test summary of that trial (`loss.mean`, `loss.std`, `loss.ci95`, plus metrics); `null` without a test split
-- `candidates[]` — per trial: `trial`, `hpo_value`, `params`, `group`, `val`, `test`, `val_mean`, `optimism` (fresh val mean − HPO value)
+- `selected_trial` — trial number to use for `best.yaml` (best `val_score`)
+- `selected_test` — test results of that trial: `summary.<key>.{mean,std,ci95}` for `loss` and each metric, with per-unit results in `seeds` (fixed split, `evaluate_group` format) or `per_fold` (CV); `null` without a test split
+- `metric`, `direction`, `seed_aggregate`, `cv_folds` — how candidates were scored
+- `candidates[]` — per trial: `trial`, `hpo_value`, `params`, `groups`, `val` (`per_seed` or `per_fold`, `summary`), `val_score`, `optimism` (> 0 = HPO value optimistic), `seed_spread`, `unstable`. Candidates carry no test results.
 
 It trains `top_k × n_seeds` runs of run.yaml length, so queue it with pueue for long runs. Re-running skips completed seeds. Select on val only; never pick a candidate by its test loss.
 
@@ -142,9 +143,12 @@ for category, params in overrides.items():
 best_config['epochs'] = FULL_EPOCHS
 best_config['seeds'] = [58, 89, 231, 928, 814]
 
-# Sync scheduler total_steps with epochs
-if 'scheduler_config' in best_config:
-    best_config['scheduler_config']['total_steps'] = FULL_EPOCHS
+# Sync the scheduler length with epochs: T_max (CosineAnnealingLR, template
+# default) or total_steps (ExpHyperbolicLR). Only touch the key that exists;
+# adding total_steps to a cosine config would break the scheduler constructor.
+for key in ('T_max', 'total_steps'):
+    if key in best_config.get('scheduler_config', {}):
+        best_config['scheduler_config'][key] = FULL_EPOCHS
 
 # Remove _Opt from project name if present
 best_config['project'] = best_config['project'].replace('_Opt', '')
@@ -259,8 +263,9 @@ def main():
     config['seeds'] = SEEDS
     config['project'] = config['project'].replace('_Opt', '')
 
-    if 'scheduler_config' in config:
-        config['scheduler_config']['total_steps'] = FULL_EPOCHS
+    for key in ('T_max', 'total_steps'):  # cosine (default) or ExpHyperbolicLR
+        if key in config.get('scheduler_config', {}):
+            config['scheduler_config'][key] = FULL_EPOCHS
 
     config['early_stopping_config'] = {
         'enabled': True, 'patience': 30, 'mode': 'min', 'min_delta': 0.0001

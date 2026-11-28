@@ -13,7 +13,7 @@ This chapter walks through a complete experiment lifecycle — from writing your
 
 One YAML file defines everything about an experiment: model architecture, optimizer, scheduler, dataset, training length, seeds. This is intentional — one file per experiment means you can reproduce any result by re-running one command with one config.
 
-Here is a complete annotated `run.yaml` for a regression task with SPlus + ExpHyperbolicLR:
+Here is a complete annotated `run.yaml` for a regression task with SPlus + ExpHyperbolicLR. The template's own default (`configs/run_template.yaml`) is AdamW + `CosineAnnealingLR`, which won an equal-budget comparison on the template's regression task ([Chapter 4](04_hpo.html#template-default-adamw--cosine)); this walkthrough uses SPlus + ExpHyperbolicLR because it shows how to handle a schedule whose geometry (`total_steps`, `upper_bound`) must stay fixed during HPO. For AdamW + cosine, set `scheduler_config.T_max` equal to `epochs` in every config and tune `lr` and `eta_min` instead.
 
 ```yaml
 # ── Project Identification ──
@@ -140,7 +140,7 @@ What happens when you run this:
    - Results are saved to `runs/<project>/<group_name>/<seed>/`.
 4. W&B and `metrics.csv` record `train_loss`, `val_loss`, `lr`, `max_grad_norm`, and `overfit_gap_ratio` every epoch, plus one `val_<name>` column per entry in `metrics:` (computed once on the whole validation set).
 
-By default `model.pt` holds the weights of the last epoch. Set `training_config.restore_best_weights: true` to save the lowest-`val_loss` epoch instead (HPO with `objective: best` does this automatically, so the saved model is the one the reported value belongs to).
+By default `model.pt` holds the weights of the last epoch. Set `training_config.restore_best_weights: true` to save the best epoch by `monitor` (lowest `val_loss` by default, or e.g. highest `val_r2`) instead (HPO with `objective: best` does this automatically for the study metric, so the saved model is the one the reported value belongs to).
 
 Two diagnostic callbacks run automatically during every training session:
 
@@ -270,7 +270,7 @@ python -m cli hpo-finalize \
   --top-k 3 --n-seeds 5 --device cuda:0
 ```
 
-It re-trains the top-k completed trials with seeds the study never used (project `SolarFlux_v0.3_FluxNet_Final`, group `<group>[t<trial>]`), ranks them by the fresh-seed validation loss, and evaluates each on the test split. The table shows the HPO value, the fresh validation mean ± std, the `optimism` (fresh val mean − HPO value; positive means the HPO value was optimistic), and the test loss ± 95% CI. The selected trial is marked with `*`, and the full report is written to `runs/SolarFlux_v0.3_FluxNet_Final/finalize_FluxNet_TPE.json`. Re-running resumes: seeds already completed are skipped. Build `best.yaml` from the selected trial.
+It re-trains the top-k completed trials with seeds the study never used (project `SolarFlux_v0.3_FluxNet_Final`, group `<group>[t<trial>]`) and scores each on the validation split with the study's `metric` and `seed_aggregate` (`val_score`). The best score is selected, and **only the selected trial** is evaluated on the test split, so the test split cannot influence the choice. The table shows the HPO value, the validation mean ± std and score, the `optimism` (positive means the HPO value was optimistic), and the worst-seed spread; candidates whose worst seed is far from the median are flagged `UNSTABLE`. The selected trial is marked with `*`, its test result (mean ± 95% CI) is printed below the table, and the full report is written to `runs/SolarFlux_v0.3_FluxNet_Final/finalize_FluxNet_TPE.json`. With `--cv-folds K`, the selection score comes from K-fold cross-validation over train+val instead of the fixed validation split. Re-running resumes: seeds already completed are skipped. Build `best.yaml` from the selected trial.
 
 ---
 

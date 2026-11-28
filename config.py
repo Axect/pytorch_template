@@ -30,9 +30,6 @@ _DuplicateKeyLoader.add_constructor(
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
 
-# Metrics the training loop actually reports (see util.run / callbacks).
-SUPPORTED_MONITORS = ("val_loss",)
-
 @dataclass
 class EarlyStoppingConfig:
     enabled: bool = False
@@ -156,15 +153,6 @@ class RunConfig:
                     f"'{self.early_stopping_config.mode}'"
                 )
 
-        # Only val_loss is produced by the training loop as a monitorable
-        # metric. Reject other values instead of silently ignoring them.
-        for label, value in [("monitor", self.monitor),
-                             ("checkpoint_config.monitor", self.checkpoint_config.monitor)]:
-            if value not in SUPPORTED_MONITORS:
-                raise ValueError(
-                    f"{label} must be one of {SUPPORTED_MONITORS}, got '{value}' "
-                    "(other metrics are not wired into the training loop yet)"
-                )
         if self.checkpoint_config.mode not in ("min", "max"):
             raise ValueError(
                 f"checkpoint_config mode must be 'min' or 'max', got "
@@ -190,8 +178,36 @@ class RunConfig:
                     f"{sorted(MetricRegistry.BUILTIN)} or a module.Class path"
                 )
 
+        # Monitors: val_loss or val_<name> of a configured metric, with a mode
+        # that matches the metric's direction (r2/accuracy: max).
+        def _mode(monitor):
+            if monitor == "val_loss":
+                return "min"
+            return MetricRegistry(self.metrics).monitor_mode(monitor)
+        monitor_mode = _mode(self.monitor)
+        if (self.early_stopping_config.enabled
+                and self.early_stopping_config.mode != monitor_mode):
+            raise ValueError(
+                f"early_stopping mode '{self.early_stopping_config.mode}' contradicts "
+                f"monitor '{self.monitor}' (improves when {monitor_mode})"
+            )
+        ckpt_mode = _mode(self.checkpoint_config.monitor)
+        if self.checkpoint_config.mode != ckpt_mode:
+            raise ValueError(
+                f"checkpoint_config mode '{self.checkpoint_config.mode}' contradicts "
+                f"monitor '{self.checkpoint_config.monitor}' (improves when {ckpt_mode})"
+            )
+
         # ── Freeze the config ──
         object.__setattr__(self, '_frozen', True)
+
+    @property
+    def monitor_mode(self) -> str:
+        """``"min"``/``"max"`` direction of :attr:`monitor`."""
+        if self.monitor == "val_loss":
+            return "min"
+        from metrics import MetricRegistry
+        return MetricRegistry(self.metrics).monitor_mode(self.monitor)
 
     def __setattr__(self, name, value):
         if name == '_frozen' or not getattr(self, '_frozen', False):
@@ -437,14 +453,21 @@ class OptimizeConfig:
     pruner: dict = field(default_factory=dict)
     search_space: dict = field(default_factory=dict)
     # Per-seed value the study optimizes: "final" (last epoch, default) or
-    # "best" (lowest val_loss over epochs; pairs with early stopping).
+    # "best" (best value of `metric` over epochs; pairs with early stopping).
     objective: str = "final"
+    # How per-seed values combine into the trial value: "mean" (default),
+    # "mean_std" (mean plus one std in the worse direction: penalizes
+    # seed-fragile configs), or "worst" (worst seed).
+    seed_aggregate: str = "mean"
+
+    SEED_AGGREGATES = ("mean", "mean_std", "worst")
 
     def __post_init__(self):
-        if self.metric not in SUPPORTED_MONITORS:
+        # `metric` is val_loss or val_<name> of a run-config metric; it is
+        # checked against the run config (and its direction) in run().
+        if not (self.metric == "val_loss" or str(self.metric).startswith("val_")):
             raise ValueError(
-                f"metric must be one of {SUPPORTED_MONITORS}, got '{self.metric}' "
-                "(run() returns the seed-averaged val_loss)"
+                f"metric must be 'val_loss' or 'val_<metric name>', got '{self.metric}'"
             )
         if self.direction not in ("minimize", "maximize"):
             raise ValueError(
@@ -454,10 +477,10 @@ class OptimizeConfig:
             raise ValueError(
                 f"objective must be 'final' or 'best', got '{self.objective}'"
             )
-        pruner_name = (self.pruner or {}).get("name", "")
-        if pruner_name.endswith("PFLPruner") and self.direction != "minimize":
+        if self.seed_aggregate not in self.SEED_AGGREGATES:
             raise ValueError(
-                "PFLPruner assumes a loss to minimize; use direction: minimize"
+                f"seed_aggregate must be one of {self.SEED_AGGREGATES}, "
+                f"got '{self.seed_aggregate}'"
             )
 
     @classmethod
@@ -584,6 +607,11 @@ class OptimizeConfig:
     def params_of(self, frozen_trial) -> dict:
         """Rebuild the :meth:`suggest_params` dict of a finished trial."""
         return self.suggest_params(optuna.trial.FixedTrial(frozen_trial.params))
+
+    def run_kwargs(self) -> dict:
+        """Objective arguments for ``util.run`` (what one trial returns)."""
+        return {"objective": self.objective, "metric": self.metric,
+                "direction": self.direction, "seed_aggregate": self.seed_aggregate}
 
     def grid_search_space(self):
         params = {}

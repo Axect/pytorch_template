@@ -522,7 +522,7 @@ After migration:
 **Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
 - `grep -c "def discard_trial" pruner.py`
 - `grep -c "def atomic_torch_save" checkpoint.py`
-- `grep -c "SUPPORTED_MONITORS" config.py`
+- `grep -c "SUPPORTED_MONITORS\|def monitor_mode" config.py` (M15 removes `SUPPORTED_MONITORS`; `monitor_mode` replaces it as the marker)
 - `grep -c "resume_from_epoch" callbacks.py`
 
 This migration contains bug fixes only. No new features or config fields are added. Several fixes change observable behavior; see the summary at the end.
@@ -763,7 +763,7 @@ Copy `$TEMPLATE_DIR/tests/test_training_options.py`.
 
 ---
 
-## M14: Evaluation Methodology (v14 → current)
+## M14: Evaluation Methodology (v14 → v15)
 
 **Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
 - `grep -c "def load_splits" config.py`
@@ -894,6 +894,105 @@ Copy `$TEMPLATE_DIR/tests/test_methodology.py`. Update the `load_data` unpacking
 - New commands: `evaluate` (per-seed + mean ± std + 95% CI on a split, default test) and `hpo-finalize` (fresh-seed re-training of the top-k trials into `<project>_Final`, selection on val, test report). `hpo-report` shows seed std and caveats. `preflight` WARNs when there is no test split.
 - `--json` output is valid JSON for group names containing `[N]`.
 - Existing runs keep their config hash and group name.
+
+---
+
+## M15: Metric objectives, seed-robust selection, CV finalize (v15 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "greater_is_better" metrics.py`
+- `grep -c "def monitor_mode" config.py`
+- `grep -c "def aggregate_seeds" util.py`
+- `grep -c "def get_values" checkpoint.py`
+- `grep -c "cv_folds" util.py`
+
+Monitors, early stopping, `best.pt`, best-epoch weights, the HPO objective and the pruner can now use any configured validation metric (`val_<name>`) in its own direction. The trial value can penalize seed-fragile configurations, and `hpo-finalize` evaluates only the selected trial on test and can score candidates by K-fold cross-validation. The template default optimizer becomes AdamW + cosine (template config files only; see "configs"). With default settings (`monitor: val_loss`, `metric: val_loss`, `seed_aggregate: mean`) and an unchanged optimizer, training and trial values are unchanged.
+
+### metrics.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/metrics.py`:
+- `Metric.greater_is_better: bool = False`; `R2Metric` and `AccuracyMetric` set it to `True`.
+- `MetricRegistry.monitor_mode(monitor)`: `"min"` for `val_loss`, the metric's direction for `val_<name>`, `ValueError` listing the available monitors otherwise.
+- Module function `monitor_value(monitor, val_loss, metrics)`.
+- **User metrics:** add `greater_is_better = True` to every custom `Metric` subclass that should be maximized (scores, accuracies, correlations). Without it, the class defaults to "lower is better", and using it as a monitor or HPO metric optimizes the wrong way.
+
+### config.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/config.py`:
+- Remove the module-level `SUPPORTED_MONITORS` and its checks in `RunConfig.__post_init__` and `OptimizeConfig.__post_init__`.
+- `RunConfig.__post_init__`: resolve the direction of `monitor` and `checkpoint_config.monitor` with `MetricRegistry(self.metrics).monitor_mode(...)` (`val_loss` is always `min`) and raise `ValueError` when `early_stopping_config.mode` (only if early stopping is enabled) or `checkpoint_config.mode` contradicts it.
+- New property `RunConfig.monitor_mode`.
+- `OptimizeConfig`: new field `seed_aggregate: str = "mean"` and class attribute `SEED_AGGREGATES = ("mean", "mean_std", "worst")`; `__post_init__` accepts `metric` of the form `val_loss` / `val_<name>` (the run config check happens in `run()`), validates `seed_aggregate`, and no longer rejects `PFLPruner` with `direction: maximize`.
+- New method `OptimizeConfig.run_kwargs()` returning `{"objective", "metric", "direction", "seed_aggregate"}`.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+- `CheckpointManager.maybe_save(..., monitor_value=None)`: `best.pt` compares `monitor_value` (falls back to `val_loss`).
+- Replace `SeedManifest.get_mean(key)` with `SeedManifest.get_values(key)` (per-seed list from each seed's `metrics`; `final_val_loss` / `best_val_loss` fall back to the entry's `val_loss` for seeds written by older versions; otherwise NaN). **If user code calls `get_mean`**, replace it with `get_values` and aggregate explicitly (`util.aggregate_seeds`); `get_mean` returned 0.0 for an empty manifest, which looked like a perfect trial.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/callbacks.py`:
+- `EarlyStoppingCallback.__init__(..., monitor="val_loss")`; `on_val_end` uses `monitor_value(self.monitor, val_loss, metrics)`.
+- `PrunerCallback.__init__(..., monitor="val_loss", maximize=False)`: `trial.report` gets the raw monitor value; template pruners get `-value` when maximizing and `inf` when `val_loss` is non-finite.
+- `CheckpointCallback`: pass `monitor_value=monitor_value(manager.monitor, val_loss, metrics)` to `maybe_save`.
+- `BestWeightsCallback.__init__(save_path, resume=False, monitor="val_loss", mode="min")`: saves `{"epoch", "monitor", "value", "val_loss", "model_state_dict"}`; on resume it reloads only a file written for the same monitor, otherwise deletes it.
+- Keep the user's custom callbacks. A custom callback that reads `val_loss` as "the" monitored value keeps working for `monitor: val_loss`; port it to `monitor_value` if the user wants it to follow a metric monitor.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+Copy from `$TEMPLATE_DIR/util.py`:
+- New `csv_column(csv_path, column)`, `final_and_best(values, mode)`, `aggregate_seeds(values, mode, how)`, `_cv_folds(ds_train, ds_val, k, seed)`, `_seed_spread(values, mode)`, `UNSTABLE_SPREAD`, `_evaluate_saved(project, group, seed, dataset, device)`, `_summarize_results(per_unit)`.
+- `run(..., objective="final", metric=None, direction=None, seed_aggregate="mean")`:
+  - `metric = metric or run_config.monitor`; `mode = MetricRegistry(run_config.metrics).monitor_mode(metric)`; raise `ValueError` if `direction` contradicts `mode`;
+  - pass `monitor=run_config.monitor` to `EarlyStoppingCallback`, `monitor=metric, maximize=mode == "max"` to `PrunerCallback`, and `monitor=metric, mode=mode` to `BestWeightsCallback`;
+  - per seed, `manifest.mark_complete(seed, val_loss, metrics={"best_val_loss": ..., f"final_{metric}": ..., f"best_{metric}": ...})` from `metrics.csv` (`csv_column` + `final_and_best`); a diverged seed records the worst value;
+  - return `aggregate_seeds(manifest.get_values(f"{objective}_{metric}"), mode, seed_aggregate)`.
+- `evaluate_group`: use `_evaluate_saved` / `_summarize_results` (same output format).
+- `finalize_study(..., cv_folds=0)`: replace with the template version (ranks trials in the study direction, scores with `opt_config.run_kwargs()` / `aggregate_seeds`, sign-normalized `optimism`, `seed_spread` / `unstable`, test only for the selected trial, K-fold mode). **If the user parses the finalize JSON**, update it: `candidates[*].val_mean` and `candidates[*].test` are gone; use `val_score`, `groups` (list) and the top-level `selected_test`.
+
+### pruner.py
+
+**Action:** None required. `PFLPruner` minimizes whatever it is given; maximize support comes from `PrunerCallback` negating the value.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- HPO objective in both: `run(trial_config, dl_train, dl_val, group_name=..., trial=trial, pruner=pruner, **opt_config.run_kwargs())` (replaces `objective=opt_config.objective`).
+- `hpo_report`: sort completed trials with `reverse=` for a `maximize` study, read per-seed values with `SeedManifest(group_path).get_values(f"{opt.objective}_{opt.metric}")` (`final_val_loss` without `--opt-config`) in `_trial_seed_values(trial, db, key)`, and take the absolute best-vs-runner-up gap.
+- `hpo_finalize`: new `--cv-folds` option passed to `finalize_study(cv_folds=...)`; replace the table renderer with the template version (columns `trial`, `HPO value`, `val (mean ± std)`, `val score`, `optimism`, `worst-seed spread`; the selected trial's test summary printed below).
+
+### configs
+
+- `configs/run_template.yaml`: the template default optimizer changes to `torch.optim.AdamW` (`lr: 1.e-2`, `weight_decay: 1.e-2`) with `torch.optim.lr_scheduler.CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1.e-6`), replacing SPlus + ExpHyperbolicLR (`lr: 3.e-1`, `total_steps`, `upper_bound: 400`, `min_lr`). Copy it from `$TEMPLATE_DIR` only if the project still uses the unmodified template file. Evidence (template regression task, 2 replicate 40-trial × 50-epoch HPO studies per arm, `hpo-finalize` top-3 on the same 5 fresh seeds): AdamW + cosine test MSE 0.00285 ± 0.00005 / 0.00281 ± 0.00003 at the 0.0025 noise floor vs SPlus 0.00407 ± 0.00079 / 0.00631 ± 0.00123, with about 30× smaller seed spread.
+- `configs/optimize_template.yaml`: search `lr` `[1e-4, 1e-1]` and `scheduler_config.eta_min` `[1e-7, 1e-4]` (log), `nodes` `{32, 64, 128}`, `layers` `[2, 5]` (the SPlus `lr` `[1e-2, 1.0]` and `min_lr` entries go away); add `seed_aggregate: mean`; the `objective` comment is generalized ("last-epoch value" / "best value per seed").
+- **Never silently change a user's optimizer or scheduler.** If the user's run/optimize configs (or their copies of the template files) use SPlus + ExpHyperbolicLR, keep them: SPlus remains supported and its search space must stay matched to it (an AdamW `lr` range on SPlus, or vice versa, wastes the study). Tell the user about the new default and the evidence, and offer an equal-budget comparison on their task (one HPO study per optimizer, then `hpo-finalize` with the same `--seeds`) before switching. If they switch, change `optimizer`, `optimizer_config`, `scheduler`, `scheduler_config` (`T_max` = `epochs`) and the optimize-config search space together, and start a new `study_name`.
+- **User run configs:** configs with `monitor: val_loss` keep working. A config with early stopping enabled whose `mode` contradicts its monitor (e.g. `mode: max` with `val_loss`), or a `checkpoint_config.mode` that contradicts `checkpoint_config.monitor`, now fails to load; fix the mode.
+- **User optimize configs:** to optimize a metric, set `metric: val_<name>` and the matching `direction` (e.g. `val_r2` + `maximize`) and make sure the run config lists the metric in `metrics:`. Suggest `seed_aggregate: mean_std` when the HPO uses 2+ seeds per trial and seed variance is large.
+
+### Tests
+
+Copy the new test functions from `$TEMPLATE_DIR/tests/test_methodology.py` (`test_finalize_maximize_metric_with_cv`, `test_cv_folds_partition_train_and_val`, `test_aggregate_seeds`, `test_aggregate_seeds_diverged_is_worst`, `test_seed_spread_flags_fragile_configs`, `test_monitor_validation`, `test_run_maximize_metric_objective`, `test_pruner_callback_negates_maximize_metric`) and the updated monitor/metric validation tests in `tests/test_config.py` and `tests/test_pruner.py`. Replace any `get_mean` use in user tests with `get_values`.
+
+### Behavior summary (what users will notice)
+
+- `monitor`, `checkpoint_config.monitor` and the HPO `metric` accept `val_<name>` of a configured metric (e.g. `val_r2` with `mode: max` / `direction: maximize`); contradicting modes or directions raise `ValueError`.
+- `PFLPruner` works for `maximize` studies; `hpo-report` sorts by the study direction.
+- `seed_aggregate: mean_std | worst` lets the trial value penalize seed-fragile configurations; the default `mean` keeps trial values as before.
+- `hpo-finalize` evaluates only the selected trial on the test split, reports `val_score`, sign-normalized `optimism`, `seed_spread` and `UNSTABLE` flags, and supports `--cv-folds K`. Its JSON keys changed.
+- `best_weights.pt` files written by M14 (without a `monitor` key) are treated as `val_loss` files and reused on `--resume` when the monitor is `val_loss`.
+- The template's `run_template.yaml` / `optimize_template.yaml` train AdamW + cosine instead of SPlus + ExpHyperbolicLR. User configs that name SPlus keep training SPlus.
 
 ---
 

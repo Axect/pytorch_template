@@ -211,12 +211,6 @@ def test_metrics_average_ignores_empty_seeds():
     assert loss == 2.0  # previously 1.0 (divided by 2 seeds)
 
 
-def test_pfl_requires_minimize():
-    with pytest.raises(ValueError):
-        OptimizeConfig(study_name="x", trials=1, seed=0, metric="val_loss",
-                       direction="maximize", pruner={"name": "pruner.PFLPruner"})
-
-
 def test_objective_best_vs_final(tmp_path, monkeypatch):
     """objective='best' returns the seed-mean of min val_loss from metrics.csv."""
     import csv

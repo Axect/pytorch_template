@@ -68,14 +68,24 @@ All fields are required unless a default is shown.
 | `data` | `str` | `"util.load_data"` | `module.function` path for the data loader function |
 | `early_stopping_config` | `EarlyStoppingConfig` | disabled | Early stopping settings (see below) |
 | `checkpoint_config` | `CheckpointConfig` | disabled | Checkpoint saving settings (see below) |
-| `monitor` | `str` | `"val_loss"` | Metric to track for best-model selection |
+| `monitor` | `str` | `"val_loss"` | What early stopping tracks and the default HPO `metric`: `val_loss` or `val_<name>` of a metric in `metrics:` (e.g. `val_r2`). Its direction comes from the metric (`r2`, `accuracy`: higher is better) |
 | `wandb` | `bool` | `True` | W&B logging on/off (terminal TUI logging is always on) |
 | `training_config` | `TrainingConfig` | plain fp32 loop | Training-loop options (see below) |
 | `metrics` | `list[str]` | `[]` | Extra validation metrics, logged every epoch as `val_<name>`: built-ins `mse`, `mae`, `r2`, `accuracy`, or a `module.Class` path to a `metrics.Metric` subclass. Unknown names are rejected at load time. Logging only; excluded from the config hash |
 
 **`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`; relative to `|best|`).
 
-**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`; only `val_loss` is supported, other values raise `ValueError`), `mode` (`"min"`/`"max"`, default `"min"`).
+**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`; `val_loss` or `val_<name>` of a configured metric, selects `best.pt`), `mode` (`"min"`/`"max"`, default `"min"`).
+
+**Monitor validation.** `monitor` and `checkpoint_config.monitor` must be `val_loss` or `val_<name>` of a metric listed in `metrics:`; anything else raises `ValueError` listing the available monitors. Each metric declares its direction (`Metric.greater_is_better`: `True` for `r2` and `accuracy`, `False` for `mse` and `mae`), and `early_stopping_config.mode` (when early stopping is enabled) and `checkpoint_config.mode` must match it: `monitor: val_r2` needs `mode: max`. `RunConfig.monitor_mode` returns `"min"` or `"max"` for `monitor`. The former `SUPPORTED_MONITORS` constant is gone.
+
+```yaml
+metrics: [mae, r2]
+monitor: val_r2              # early stopping and the default HPO metric
+early_stopping_config:
+  enabled: true
+  mode: max                  # must match r2 (higher is better)
+```
 
 **`TrainingConfig` sub-fields** (every default reproduces the plain loop bit-for-bit):
 
@@ -90,7 +100,7 @@ All fields are required unless a default is shown.
 | `pin_memory` | `null` | `null` = pin when `device` is CUDA |
 | `deterministic` | `false` | `torch.use_deterministic_algorithms(True, warn_only=True)` |
 | `fast_tensor_loader` | `true` | For `TensorDataset`s (and `Subset`s of them) with `num_workers: 0`, gather each batch with one index op instead of per-sample Python. It produces the same batches and the same RNG consumption as `DataLoader` |
-| `restore_best_weights` | `false` | Write `model.pt` from the lowest-`val_loss` epoch instead of the last one. `BestWeightsCallback` keeps those weights in `best_weights.pt` during training (atomic writes, kept across `--resume`). Implied by HPO `objective: best`, so the saved model matches the reported value. Takes precedence over the divergence fallback to `latest_model.pt` |
+| `restore_best_weights` | `false` | Write `model.pt` from the best epoch by `monitor` (lowest `val_loss` by default; the study `metric` in an HPO trial) instead of the last one. `BestWeightsCallback` keeps those weights in `best_weights.pt` during training (atomic writes, kept across `--resume`). Implied by HPO `objective: best`, so the saved model matches the reported value. Takes precedence over the divergence fallback to `latest_model.pt` |
 
 **Resume compatibility.** The fields that do not change the optimization trajectory (`compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`, `restore_best_weights`) are excluded from the config hash, and so is the top-level `metrics` list. When the remaining fields are at their defaults, the whole section is excluded. Configs written before `training_config` or `metrics` existed therefore keep their hash and remain resumable. Non-default optimization-relevant fields are also appended to the group name (e.g. `_gc_1.0000e+00_amp_bf16`), so such a run is not mistaken for an already-completed one.
 
@@ -153,9 +163,10 @@ Tier 2 validation (`validate_for_execution`) will catch any `ImportError` or mis
 study_name: Optimize_Template
 trials: 20
 seed: 42
-metric: val_loss
-direction: minimize
-objective: final        # 'final' (last epoch) or 'best' (lowest val_loss per seed)
+metric: val_loss        # 'val_loss' or 'val_<name>' of a run-config metric (e.g. val_r2)
+direction: minimize     # must match the metric: maximize for val_r2 / val_accuracy
+objective: final        # 'final' (last epoch) or 'best' (best epoch per seed)
+seed_aggregate: mean    # 'mean' (default), 'mean_std' or 'worst'
 
 sampler:
   name: optuna.samplers.TPESampler
@@ -187,23 +198,24 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-2
-      max: 1.e+0
+      min: 1.e-4
+      max: 1.e-1
       log: true        # log-uniform sampling — essential for learning rates
   scheduler_config:
-    # upper_bound is not searched: the run config fixes it (400)
-    min_lr:
+    eta_min:           # CosineAnnealingLR floor; T_max is fixed (= epochs)
       type: float
       min: 1.e-7
       max: 1.e-4
       log: true
 ```
 
-**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients. The template ranges come from HPO studies on the template's regression task: with the earlier `lr` range `[1e-3, 1e-2]` the best trial sat at the upper edge with R² 0.08 (see [Chapter 4](04_hpo.html#splus-wide-lr-range-is-correct)). `upper_bound` is schedule geometry and is fixed in the run config (`upper_bound: 400` in `run_template.yaml`), not searched: in the two studies with wide `lr` ranges its fANOVA importance was 0.001 and 0.000 (versus 0.73 and 0.74 for `lr`). The matching `run_template.yaml` defaults are `lr: 0.3` and `upper_bound: 400`.
+**`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients. The template search space matches the template's default optimizer, `torch.optim.AdamW` (`lr: 1e-2`, `weight_decay: 1e-2`) with `CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1e-6`): `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log), `nodes` in `{32, 64, 128}`, `layers` in `[2, 5]`. `T_max` is schedule geometry and stays equal to `epochs`, so it is not searched. AdamW + cosine replaced SPlus + ExpHyperbolicLR as the template default after an equal-budget HPO comparison on the template's regression task (see [Chapter 4](04_hpo.html#template-default-adamw--cosine)). If you switch to SPlus, use the SPlus ranges described there (`lr` `[1e-3, 1e+0]` or narrower, fixed `upper_bound`).
 
-**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. The template enables `multivariate` and `group` (joint modelling of interacting parameters such as `lr` and `min_lr`, including conditional spaces) and `constant_liar` (several workers sharing one storage do not propose the same point while trials are running); Optuna's `ExperimentalWarning` for these flags is suppressed. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
+**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. The template enables `multivariate` and `group` (joint modelling of interacting parameters such as `lr` and `min_lr`, including conditional spaces) and `constant_liar` (several workers sharing one storage do not propose the same point while trials are running); Optuna's `ExperimentalWarning` for these flags is suppressed. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given.
 
-**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes a running trial when its latest value, averaged over the seeds it has reported, is worse than that of every top-k trial at the same epochs of the same seeds, and only at epochs that pass a rank check: over the completed trials, the Spearman correlation between the value at that epoch and the final value must be at least `rank_rho_min` (see [Chapter 4](04_hpo.html#pfl-pruner)). Only trials whose seeds all finish with a finite loss feed the pruner's state (`complete_trial`); pruned, failed, or diverged (objective `inf`) trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
+**Objective (`metric`, `direction`, `objective`, `seed_aggregate`):** `metric` is `val_loss` or `val_<name>`; `OptimizeConfig` only checks the form, and `run()` checks that the run config's `metrics:` produces it and that `direction` matches the metric's own direction (`ValueError` otherwise, e.g. `val_r2` with `minimize`). `objective: final` scores each seed by the metric at its last epoch, `best` by its best epoch. `seed_aggregate` combines the per-seed values into the trial value: `mean`; `mean_std`, the mean shifted by one sample standard deviation towards the worse side, which penalizes configurations whose result depends on the seed; or `worst`, the worst seed. A diverged seed makes the trial the worst possible value. `OptimizeConfig.run_kwargs()` returns these four as keyword arguments for `util.run`, which is how `cli.py` and `main.py` call it. See [Chapter 4](04_hpo.html#objective).
+
+**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes a running trial when its latest value, averaged over the seeds it has reported, is worse than that of every top-k trial at the same epochs of the same seeds, and only at epochs that pass a rank check: over the completed trials, the Spearman correlation between the value at that epoch and the final value must be at least `rank_rho_min` (see [Chapter 4](04_hpo.html#pfl-pruner)). It works for `maximize` studies as well: the pruner sees the negated metric. Only trials whose seeds all finish with a finite loss feed the pruner's state (`complete_trial`); pruned, failed, or diverged (objective worst) trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
 
 **Trial configs:** `OptimizeConfig.trial_run_config(base_config, params, project)` deep-merges a `suggest_params` dict into the base `RunConfig` (the HPO objective in `cli.py` and `main.py` uses it with `project=f"{base.project}_Opt"`). `OptimizeConfig.params_of(frozen_trial)` rebuilds that dict for a finished trial through `optuna.trial.FixedTrial`, which is how `hpo-finalize` re-creates the top trials.
 

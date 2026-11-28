@@ -45,7 +45,8 @@ python -m cli evaluate --project MyProject --group <group> --split test
 | "내 머신에서는 됐는데..." | 실행마다 Python/PyTorch/CUDA/GPU/git 해시 전체 출처 기록 |
 | 수동 하이퍼파라미터 튜닝 | Optuna + PFL 프루너로 가망 없는 트라이얼 조기 가지치기 |
 | HPO가 끝나도 결과가 블랙박스 | `hpo-report`로 파라미터 중요도(fANOVA), 경계 경고, 상위-K 트라이얼의 시드 간 표준편차와 주의사항 확인 |
-| HPO 최적값이 낙관적으로 편향됨 (winner's curse) | `hpo-finalize`가 상위 트라이얼을 새 시드로 재학습해 val로 선택하고 test 손실을 95% 신뢰구간과 함께 보고 |
+| HPO 최적값이 낙관적으로 편향됨 (winner's curse) | `hpo-finalize`가 상위 트라이얼을 새 시드(또는 K-fold 교차검증)로 재학습해 val로 선택하고, 선택된 트라이얼만 test로 평가 |
+| 시드에 취약한 설정이 study에서 이김 | `seed_aggregate: mean_std` 또는 `worst`로 나쁜 시드 기준으로 평가; `hpo-finalize`가 불안정한 후보를 표시 |
 | 검증 손실을 모델 선택과 최종 보고에 함께 사용 | `(train, val, test)` 3분할; 최종 수치는 `evaluate --split test`로 |
 | 묵시적 과적합 또는 그래디언트 폭발 | `GradientMonitorCallback`과 `OverfitDetectionCallback`이 자동 감지 후 W&B에 로깅 |
 | 지난달 결과를 재현할 수 없음 | 결정론적 다중 시드 학습 + 체크포인트 재개 |
@@ -90,7 +91,7 @@ python -m cli evaluate       ← held-out test 분할에서 평균 ± 표준편�
 
 **Phase 4 — Optuna + PFL 프루너를 활용한 HPO.** PFL 프루너(`pruner.PFLPruner`)는 실행 중인 트라이얼이 **같은 에폭, 같은 시드**에서 상위-K 완료 트라이얼 모두보다 나쁠 때만 가지치기합니다. 또한 **순위 검사**를 통과한 에폭에서만 가지치기합니다: 완료된 트라이얼들에서 해당 에폭의 값과 최종 값의 Spearman 상관계수가 `rank_rho_min`(기본 0.8) 이상이어야 합니다. 순위가 언제 안정되는지는 문제마다 다르므로(실제 HPO study 세 개에서 에폭 5의 상관계수는 0.15, 0.85, 0.22) 고정된 warmup 비율 대신 순위 검사가 가지치기 시점을 정하고, `n_warmup_epochs`는 최소값 역할만 합니다. 꼬리 구간 최소제곱 피팅으로 얻은 예측 최종 손실(`predicted_final_loss`)은 보고용으로만 쓰입니다. 기본 TPE 샘플러는 `multivariate`, `group`, `constant_liar`를 켠 상태로 실행됩니다.
 
-**Phase 5 — HPO 분석.** `hpo-report`가 Optuna SQLite 데이터베이스를 읽어 fANOVA 기반 파라미터 중요도, 경계 경고(탐색 공간 끝에 최적값이 있다면 범위를 넓혀야 한다는 신호), 트라이얼별 시드 간 표준편차가 포함된 상위-K 순위 표, 주의사항 목록을 생성합니다. 이어서 `hpo-finalize`가 상위-K 트라이얼을 HPO에서 쓰지 않은 새 시드로 재학습(프로젝트 `<project>_Final`)해 새 시드의 검증 손실로 순위를 매기고, 각 후보의 test 손실과 `optimism`(새 시드 val 평균 − HPO 값)을 보고합니다.
+**Phase 5 — HPO 분석.** `hpo-report`가 Optuna SQLite 데이터베이스를 읽어 fANOVA 기반 파라미터 중요도, 경계 경고(탐색 공간 끝에 최적값이 있다면 범위를 넓혀야 한다는 신호), 트라이얼별 시드 간 표준편차가 포함된 상위-K 순위 표, 주의사항 목록을 생성합니다. 이어서 `hpo-finalize`가 상위-K 트라이얼을 HPO에서 쓰지 않은 새 시드로 재학습(프로젝트 `<project>_Final`)해 study의 지표와 시드 집계 방식으로 검증 점수(`val_score`)를 매기고, 가장 좋은 후보를 선택합니다. test 분할은 선택된 트라이얼만 평가하므로 선택에 영향을 주지 않습니다. 각 후보의 `optimism`(양수면 HPO 값이 낙관적)과 최악 시드 편차도 보고합니다.
 
 **Phase 6 — 최종 학습.** 선택된 HPO 파라미터를 `best.yaml`로 저장하고, 다중 시드로 확장해 완전히 학습합니다.
 
@@ -114,7 +115,7 @@ User: "FluxNet 모델 버전 0.3에 HPO 설정해줘"
 Agent: configs/SolarFlux_v0.3/fluxnet_run.yaml 생성
        configs/SolarFlux_v0.3/fluxnet_opt.yaml 생성
        preflight를 실행해 설정 오류 확인
-       최적 SPlus + ExpHyperbolicLR 기본값으로 HPO 실행
+       템플릿 기본값(AdamW + cosine)으로 HPO 실행
        hpo-report를 실행해 결과 분석
        hpo-finalize로 상위 트라이얼을 새 시드에서 재확인
        선택된 파라미터 추출 → fluxnet_best.yaml
@@ -122,7 +123,7 @@ Agent: configs/SolarFlux_v0.3/fluxnet_run.yaml 생성
        evaluate로 held-out test 손실 보고
 ```
 
-이 skill에는 도메인 지식이 내장되어 있습니다: SPlus의 올바른 lr 범위(일반적인 1e-5~1e-2가 아닌 1e-3~1e+0), hyperbolic 스케줄러에서 `total_steps`를 HPO `epochs`와 동기화해서는 안 되는 이유, 그리고 경계 경고를 해석하는 방법. 일일이 외우지 않아도 연구 수준의 기본값을 바로 활용할 수 있습니다.
+이 skill에는 도메인 지식이 내장되어 있습니다: 템플릿 기본값 AdamW + cosine(템플릿 과제에서 SPlus + ExpHyperbolicLR를 대체한 이유 포함), SPlus를 쓸 때의 올바른 lr 범위(일반적인 1e-5~1e-2가 아닌 1e-3~1e+0), hyperbolic 스케줄러에서 `total_steps`를 HPO `epochs`와 동기화해서는 안 되는 이유, 그리고 경계 경고를 해석하는 방법. 일일이 외우지 않아도 연구 수준의 기본값을 바로 활용할 수 있습니다.
 
 > 자세한 내용은 [`skills/pytorch-train/`](skills/pytorch-train/)을 참조하십시오.
 
@@ -200,25 +201,24 @@ python -m cli analyze
 project: MyProject
 device: cuda:0
 net: model.MLP                                         # importlib으로 해석 가능한 임의의 경로
-optimizer: pytorch_optimizer.SPlus
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+optimizer: torch.optim.AdamW                           # 템플릿 기본값 (SPlus 등도 사용 가능)
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 criterion: torch.nn.MSELoss
 criterion_config: {}
 data: recipes.regression.data.load_data                # 임의의 load_data() 함수를 가리킴
 metrics: [mae, r2]                                     # 추가 검증 지표, val_mae / val_r2로 로깅
 seeds: [89, 231, 928, 814, 269]                        # 다중 시드 재현성
-epochs: 150
+epochs: 50
 batch_size: 256
 net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 1.e-1
-  eps: 1.e-10
+  lr: 1.e-2
+  weight_decay: 1.e-2
 scheduler_config:
-  total_steps: 150
-  upper_bound: 300
-  min_lr: 1.e-6
+  T_max: 50                                            # = epochs
+  eta_min: 1.e-6
 ```
 
 `data` 필드는 importlib을 통해 임의의 `load_data()` 함수를 가리킵니다. 한 줄만 바꾸면 데이터셋 교체 — `cli.py`나 `util.py` 수정 불필요.
@@ -245,7 +245,7 @@ scheduler_config:
 | `WandbLoggingCallback` | 80 | 모든 지표를 Weights & Biases에 로깅 |
 | `PrunerCallback` | 85 | Optuna 프루너에 보고, TrialPruned 발생 |
 | `EarlyStoppingCallback` | 90 | patience 기반 조기 종료 |
-| `BestWeightsCallback` | 93 | 최저 `val_loss` 에폭의 가중치를 `best_weights.pt`에 보관 (`restore_best_weights` 또는 HPO `objective: best`일 때) |
+| `BestWeightsCallback` | 93 | `monitor` 기준 최적 에폭의 가중치를 `best_weights.pt`에 보관 (`restore_best_weights` 또는 HPO `objective: best`일 때) |
 | `CheckpointCallback` | 95 | 주기적/최적 모델 체크포인트 저장 |
 
 `TrainingCallback`을 상속하는 것만으로 사용자 정의 동작을 추가할 수 있습니다 — 학습 루프는 전혀 수정 불필요:
@@ -376,7 +376,9 @@ Study의 최적값은 같은 시드와 같은 검증 분할에서 잡음이 섞�
 python -m cli hpo-finalize configs/my_run.yaml configs/my_opt.yaml --top-k 3 --n-seeds 5
 ```
 
-상위-K 완료 트라이얼을 study가 쓰지 않은 시드로 `<project>_Final` 프로젝트에 재학습하고, 새 시드의 검증 손실로 선택한 뒤 각 후보의 test 손실(95% 신뢰구간)과 `optimism`(새 시드 val 평균 − HPO 값)을 보고합니다. 보고서는 `runs/<project>_Final/finalize_<study>.json`에 저장됩니다.
+상위-K 완료 트라이얼을 study가 쓰지 않은 시드로 `<project>_Final` 프로젝트에 재학습하고, study의 지표와 시드 집계 방식으로 검증 점수를 매겨 가장 좋은 후보를 선택합니다(`--cv-folds K`를 주면 고정된 검증 분할 대신 train+val에 대한 K-fold 교차검증 점수를 씁니다). test 분할은 선택된 트라이얼만 평가하므로(평균 ± 95% 신뢰구간) 선택에 영향을 주지 않습니다. 표에는 각 후보의 `optimism`(양수면 HPO 값이 낙관적)과 최악 시드 편차가 함께 나오고, 시드에 취약한 후보는 `UNSTABLE`로 표시됩니다. 보고서는 `runs/<project>_Final/finalize_<study>.json`에 저장됩니다.
+
+HPO 목적 함수로 로깅되는 어떤 지표든 쓸 수 있습니다: optimize 설정에 `metric: val_r2`와 `direction: maximize`를 지정하고(run 설정의 `metrics:`에 `r2`가 있어야 함), `seed_aggregate: mean | mean_std | worst`로 시드 값을 트라이얼 값으로 합치는 방식을 정합니다.
 
 ---
 
@@ -422,7 +424,7 @@ criterion_config:
 metrics: [mse, mae, r2, my_module.MyMetric]   # 내장: mse, mae, r2, accuracy
 ```
 
-각 지표는 매 에폭 전체 검증 세트에서 한 번 계산되어 `metrics.csv`와 W&B에 `val_<name>`으로 로깅됩니다. `evaluate`와 `analyze`도 같은 지표를 보고합니다. 레지스트리를 직접 사용할 수도 있습니다:
+각 지표는 매 에폭 전체 검증 세트에서 한 번 계산되어 `metrics.csv`와 W&B에 `val_<name>`으로 로깅됩니다. `evaluate`와 `analyze`도 같은 지표를 보고합니다. 어떤 지표든 학습과 HPO의 기준으로 쓸 수 있습니다: `monitor: val_r2`(조기 종료, `mode: max`), `checkpoint_config.monitor`, optimize 설정의 `metric`(`direction: maximize`). 각 지표 클래스는 `greater_is_better`로 방향을 선언하며, 방향과 맞지 않는 mode나 direction은 거부됩니다. 레지스트리를 직접 사용할 수도 있습니다:
 
 ```python
 from metrics import MetricRegistry
@@ -488,7 +490,7 @@ pytorch_template/
 | `python -m cli preview <config>` | 모델 아키텍처 및 파라미터 수 출력, 학습 없음 |
 | `python -m cli doctor` | Python, PyTorch, CUDA, wandb, 필수 패키지 확인 |
 | `python -m cli hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO 결과 분석: 파라미터 중요도, 경계 경고, 상위-K와 시드 간 표준편차, 주의사항 |
-| `python -m cli hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--device DEV] [--json]` | 상위-K HPO 트라이얼을 새 시드로 재학습; val로 선택, test ± 95% CI 보고 |
+| `python -m cli hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--cv-folds K] [--device DEV] [--json]` | 상위-K HPO 트라이얼을 새 시드 또는 K-fold 교차검증으로 재학습; val로 선택, 선택된 트라이얼만 test ± 95% CI 보고 |
 | `python -m cli evaluate [--project P] [--group G] [--split train\|val\|test] [--device DEV] [--json]` | 그룹의 모든 시드를 한 분할(기본 `test`)에서 평가: 손실 + 지표, 평균 ± 표준편차, 95% CI |
 | `python -m cli analyze [--project P] [--group G] [--seed S] [--device DEV]` | 시드 하나의 검증 손실 + 지표 (설정의 criterion 사용) |
 | `python -m cli monitor [PATH] [--interval MS] [--list]` | 실시간 TUI 모니터 실행 (또는 가용한 런 목록 표시) |

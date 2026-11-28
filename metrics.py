@@ -4,8 +4,13 @@ import importlib
 
 
 class Metric:
-    """Base class for metrics."""
+    """Base class for metrics.
+
+    ``greater_is_better`` tells monitors (early stopping, checkpoints, best
+    weights, HPO objective, pruner) which direction is an improvement.
+    """
     name: str = "metric"
+    greater_is_better: bool = False
 
     def __call__(self, y_pred: torch.Tensor, y_true: torch.Tensor) -> float:
         raise NotImplementedError
@@ -25,6 +30,7 @@ class MAEMetric(Metric):
 
 class R2Metric(Metric):
     name = "r2"
+    greater_is_better = True
     def __call__(self, y_pred, y_true):
         ss_res = ((y_true - y_pred) ** 2).sum()
         ss_tot = ((y_true - y_true.mean()) ** 2).sum()
@@ -37,6 +43,7 @@ class AccuracyMetric(Metric):
     """Top-1 accuracy for class logits ``[N, C]`` against integer labels
     ``[N]`` (or one-hot / probability targets ``[N, C]``)."""
     name = "accuracy"
+    greater_is_better = True
     def __call__(self, y_pred, y_true):
         pred = y_pred.argmax(dim=-1)
         target = y_true.argmax(dim=-1) if y_true.dim() == y_pred.dim() else y_true
@@ -76,3 +83,25 @@ class MetricRegistry:
         for metric in self.metrics:
             results[metric.name] = metric(y_pred, y_true)
         return results
+
+    def monitor_mode(self, monitor: str) -> str:
+        """``"min"``/``"max"`` for ``"val_loss"`` or ``"val_<metric name>"``.
+
+        Raises ``ValueError`` when the monitor is not produced by the
+        training loop (``val_loss`` or one of this registry's metrics).
+        """
+        if monitor == "val_loss":
+            return "min"
+        for metric in self.metrics:
+            if monitor == f"val_{metric.name}":
+                return "max" if metric.greater_is_better else "min"
+        available = ["val_loss"] + [f"val_{m.name}" for m in self.metrics]
+        raise ValueError(
+            f"monitor '{monitor}' is not produced by the training loop; "
+            f"available: {available} (add the metric to `metrics:`)"
+        )
+
+
+def monitor_value(monitor: str, val_loss: float, metrics: dict) -> float:
+    """Value of ``monitor`` for one validation pass."""
+    return val_loss if monitor == "val_loss" else metrics[monitor]

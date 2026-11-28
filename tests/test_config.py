@@ -204,10 +204,14 @@ def test_unsupported_monitor_rejected(sample_config, override):
 
 
 def test_unsupported_metric_rejected():
+    """OptimizeConfig accepts val_loss / val_<metric> (checked against the run
+    config in run()); anything else, or a bad direction/aggregate, fails."""
     with pytest.raises(ValueError):
-        _opt_config(metric="val_acc")
+        _opt_config(metric="accuracy")
     with pytest.raises(ValueError):
         _opt_config(direction="min")
+    with pytest.raises(ValueError):
+        _opt_config(seed_aggregate="median")
 
 
 def test_optimize_seed_forwarded_to_sampler():

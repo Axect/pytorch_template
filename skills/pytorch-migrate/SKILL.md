@@ -69,7 +69,7 @@ Run these checks **in order** — the first missing feature determines the start
 | `util.py` has `start_epoch` parameter on `Trainer.train` | `start_epoch` literal in util.py | v9 (pre-resume) |
 | `pruner.py` has `discard_trial` | `def discard_trial` exists | v11 (pre-correctness-fixes) |
 | `checkpoint.py` has `atomic_torch_save` | `def atomic_torch_save` exists | v11 (pre-correctness-fixes) |
-| `config.py` has `SUPPORTED_MONITORS` | `SUPPORTED_MONITORS` literal | v11 (pre-correctness-fixes) |
+| `config.py` has `SUPPORTED_MONITORS` or `monitor_mode` | either literal (M15 replaced `SUPPORTED_MONITORS` by `def monitor_mode`) | v11 (pre-correctness-fixes) |
 | `pruner.py` has `sync_with_study` | `def sync_with_study` exists | v12 (pre-pruner-persistence) |
 | `callbacks.py` has `step_offset` | `step_offset` literal in `PrunerCallback` | v12 (pre-pruner-persistence) |
 | `config.py` has `TrainingConfig` | `class TrainingConfig` exists | v13 (pre-training-options) |
@@ -78,6 +78,8 @@ Run these checks **in order** — the first missing feature determines the start
 | `util.py` has `finalize_study` | `def finalize_study` exists | v14 (pre-evaluation-methodology) |
 | `callbacks.py` has `BestWeightsCallback` | `class BestWeightsCallback` exists | v14 (pre-evaluation-methodology) |
 | `pruner.py` has `rank_reliability` | `def rank_reliability` exists | v14 (pre-evaluation-methodology) |
+| `metrics.py` has `greater_is_better` | `greater_is_better` literal | v15 (pre-metric-objectives) |
+| `util.py` has `aggregate_seeds` | `def aggregate_seeds` exists | v15 (pre-metric-objectives) |
 | All checks pass | — | Current (up to date) |
 
 ```bash
@@ -101,7 +103,7 @@ grep -c "def find_resume_checkpoint" checkpoint.py 2>/dev/null || echo "0"
 grep -c "start_epoch" util.py 2>/dev/null || echo "0"
 grep -c "def discard_trial" pruner.py 2>/dev/null || echo "0"
 grep -c "def atomic_torch_save" checkpoint.py 2>/dev/null || echo "0"
-grep -c "SUPPORTED_MONITORS" config.py 2>/dev/null || echo "0"
+grep -c "SUPPORTED_MONITORS\|def monitor_mode" config.py 2>/dev/null || echo "0"
 grep -c "def sync_with_study" pruner.py 2>/dev/null || echo "0"
 grep -c "step_offset" callbacks.py 2>/dev/null || echo "0"
 grep -c "class TrainingConfig" config.py 2>/dev/null || echo "0"
@@ -110,6 +112,8 @@ grep -c "def load_splits" config.py 2>/dev/null || echo "0"
 grep -c "def finalize_study" util.py 2>/dev/null || echo "0"
 grep -c "class BestWeightsCallback" callbacks.py 2>/dev/null || echo "0"
 grep -c "def rank_reliability" pruner.py 2>/dev/null || echo "0"
+grep -c "greater_is_better" metrics.py 2>/dev/null || echo "0"
+grep -c "def aggregate_seeds" util.py 2>/dev/null || echo "0"
 ```
 
 ---
@@ -137,7 +141,8 @@ Read `references/migrations.md` for the structural migration guide. Each migrati
 | M11: Training Correctness Fixes | v11→v12 | Numeric checkpoint cleanup, CSV history kept on resume, pruned trials excluded from PFL stats, sign-safe early stopping, real exceptions re-raised (`catch=(RuntimeError,)` in HPO), NaN/Inf guard before `backward`, non-finite epochs never checkpointed, sampler seed forwarded + `monitor`/`metric` validation, atomic checkpoint writes |
 | M12: HPO Pruner Persistence + Optuna Reporting + Objective | v12→v13 | PFL state rebuilt from study storage (`sync_with_study`), `trial.report` every epoch (step = seed_idx·epochs + epoch), native `optuna.pruners.*` support, `target_epoch` defaults to `epochs`, `predict_final_loss` at t = epochs−1, `objective: final|best`, `total_steps` vs `epochs` warning |
 | M13: Training Options + Fast Data Path | v13→v14 | `TrainingConfig` (grad clipping, accumulation, bf16/fp16 AMP + checkpointed GradScaler, no-decay groups, compile, workers/pinning, deterministic), hash-compatible; device-side grad norms (1 sync/epoch); `FastTensorLoader` + `build_dataloaders` |
-| M14: Evaluation Methodology | v14→current | Least-squares tail fit in `predict_final_loss` (reporting only); new `PFLPruner` rule: same-epoch, same-seed comparison with the top-k, gated by a Spearman rank check (`rank_rho_min`, `min_rank_trials`, `rank_reliability`, `pruner.spearman`); `(train, val, test)` splits + `RunConfig.load_splits()`; `evaluate` / `hpo-finalize` CLI (`evaluate_model`, `summarize`, `evaluate_group`, `finalize_study`); `restore_best_weights` + `BestWeightsCallback`; `metrics:` field logged as `val_<name>` (+ `accuracy`); TPE multivariate/group/constant_liar, PFL `n_warmup_epochs: 5`, `rank_rho_min: 0.8`; template SPlus `lr: 0.3`, fixed `upper_bound: 400` (no longer searched), `lr` search `[1e-2, 1.0]`; scikit-learn dependency; `hpo-report` seed std + caveats + log-space boundary margin; `--json` via `typer.echo` |
+| M14: Evaluation Methodology | v14→v15 | Least-squares tail fit in `predict_final_loss` (reporting only); new `PFLPruner` rule: same-epoch, same-seed comparison with the top-k, gated by a Spearman rank check (`rank_rho_min`, `min_rank_trials`, `rank_reliability`, `pruner.spearman`); `(train, val, test)` splits + `RunConfig.load_splits()`; `evaluate` / `hpo-finalize` CLI (`evaluate_model`, `summarize`, `evaluate_group`, `finalize_study`); `restore_best_weights` + `BestWeightsCallback`; `metrics:` field logged as `val_<name>` (+ `accuracy`); TPE multivariate/group/constant_liar, PFL `n_warmup_epochs: 5`, `rank_rho_min: 0.8`; template SPlus `lr: 0.3`, fixed `upper_bound: 400` (no longer searched), `lr` search `[1e-2, 1.0]`; scikit-learn dependency; `hpo-report` seed std + caveats + log-space boundary margin; `--json` via `typer.echo` |
+| M15: Metric objectives, seed-robust selection, CV finalize | v15→current | `Metric.greater_is_better`, `MetricRegistry.monitor_mode`, `metrics.monitor_value`; `monitor` / `checkpoint_config.monitor` / HPO `metric` may be `val_<name>` with direction checks (`SUPPORTED_MONITORS` removed, `RunConfig.monitor_mode`); monitor-aware early stopping, `best.pt`, `BestWeightsCallback`; `PFLPruner` for `maximize` via `PrunerCallback(monitor, maximize)`; `run(metric, direction, seed_aggregate)` + `OptimizeConfig.run_kwargs()`; `SeedManifest.get_values` replaces `get_mean`; `seed_aggregate: mean \| mean_std \| worst` (`aggregate_seeds`); `hpo-finalize`: `val_score`, sign-normalized `optimism`, `seed_spread`/`unstable`, test only for the selected trial, `--cv-folds K`; template default optimizer AdamW + cosine (user SPlus configs are kept) |
 
 ---
 
@@ -172,6 +177,13 @@ If the project's data function returns `(train, val)`, tell the user to return `
 
 - Run configs: `metrics: [mae, r2]` (regression) or `[accuracy]` (classification); `training_config.restore_best_weights: true` if the user wants `model.pt` from the best epoch. Both keep the config hash.
 - Optimize configs: TPE `kwargs: {multivariate: true, group: true, constant_liar: true}` and PFL `rank_rho_min: 0.8` with a small `n_warmup_epochs` (5, or 2–3 for 10-epoch HPO; no longer about 30% of `epochs`), for new studies only.
+
+### Monitors and objectives (M15+)
+
+- Configs with early stopping enabled must have `early_stopping_config.mode` matching the monitor's direction, and `checkpoint_config.mode` must match `checkpoint_config.monitor` (`min` for `val_loss`). Fix contradicting modes; they now fail to load.
+- To optimize a metric, the optimize config needs `metric: val_<name>` and the matching `direction`, and the run config must list the metric in `metrics:`. Optional `seed_aggregate: mean_std` or `worst` for 2+ seeds per trial.
+- Custom `Metric` subclasses that should be maximized need `greater_is_better = True`.
+- The template default optimizer is now AdamW + `CosineAnnealingLR`. **Never change a user's optimizer or scheduler silently**: keep SPlus + ExpHyperbolicLR configs as they are, report the new default and its evidence, and switch (optimizer, scheduler, `T_max` = `epochs`, and the matching search space together) only if the user asks.
 
 ### Verify config compatibility
 

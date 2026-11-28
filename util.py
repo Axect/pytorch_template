@@ -575,40 +575,86 @@ def summarize(values) -> dict:
 OBJECTIVES = ("final", "best")
 
 
-def best_val_loss_from_csv(csv_path: str) -> float:
-    """Lowest finite ``val_loss`` recorded in a run's ``metrics.csv``.
-
-    Returns ``inf`` if the file is missing or holds no finite value.
-    """
+def csv_column(csv_path: str, column: str) -> list[float]:
+    """Values of one ``metrics.csv`` column in epoch order (unparseable
+    entries become NaN; a missing file gives ``[]``)."""
     import csv
-    best = math.inf
     if not os.path.exists(csv_path):
-        return best
+        return []
+    out = []
     with open(csv_path, newline="") as f:
         for row in csv.DictReader(f):
             try:
-                value = float(row["val_loss"])
+                out.append(float(row[column]))
             except (KeyError, TypeError, ValueError):
-                continue
-            if math.isfinite(value):
-                best = min(best, value)
-    return best
+                out.append(math.nan)
+    return out
+
+
+def final_and_best(values: list[float], mode: str) -> tuple[float, float]:
+    """Last value and best finite value of a curve (``mode``: ``"min"`` or
+    ``"max"``). Missing or non-finite values count as the worst possible."""
+    worst = math.inf if mode == "min" else -math.inf
+    finite = [v for v in values if math.isfinite(v)]
+    final = values[-1] if values and math.isfinite(values[-1]) else worst
+    if not finite:
+        return final, worst
+    return final, (min(finite) if mode == "min" else max(finite))
+
+
+def aggregate_seeds(values, mode: str, how: str = "mean") -> float:
+    """Combine per-seed objective values into one trial value.
+
+    ``how``: ``"mean"``; ``"mean_std"`` — mean shifted by one sample std
+    towards the worse side (penalizes configurations whose result depends on
+    the seed); ``"worst"`` — the worst seed. Any non-finite seed (divergence)
+    makes the result the worst possible value.
+    """
+    vals = [float(v) for v in values]
+    worst = math.inf if mode == "min" else -math.inf
+    if not vals or not all(math.isfinite(v) for v in vals):
+        return worst
+    sign = 1.0 if mode == "min" else -1.0          # +1: larger is worse
+    if how == "worst":
+        return max(vals) if mode == "min" else min(vals)
+    mean = sum(vals) / len(vals)
+    if how == "mean":
+        return mean
+    if how == "mean_std":
+        std = (math.sqrt(sum((v - mean) ** 2 for v in vals) / (len(vals) - 1))
+               if len(vals) > 1 else 0.0)
+        return mean + sign * std
+    raise ValueError(f"unknown seed aggregate '{how}'")
 
 
 def run(
     run_config: RunConfig, dl_train, dl_val, group_name=None, trial=None, pruner=None,
-    resume: bool = False, objective: str = "final",
+    resume: bool = False, objective: str = "final", metric: str | None = None,
+    direction: str | None = None, seed_aggregate: str = "mean",
 ):
-    """Train every seed of ``run_config`` and return the seed-averaged objective.
+    """Train every seed of ``run_config`` and return the trial objective.
 
     Args:
-        objective: ``"final"`` — val_loss of the last trained epoch (default;
-            unbiased, matches what a re-run produces). ``"best"`` — lowest
-            val_loss over the epochs of each seed (pairs with early stopping;
-            a diverged seed still counts as ``inf``).
+        objective: per-seed value — ``"final"``: ``metric`` at the last trained
+            epoch (default; matches what a re-run produces); ``"best"``: its
+            best value over the epochs (pairs with early stopping; also makes
+            ``model.pt`` the best epoch). A diverged seed counts as the worst
+            possible value.
+        metric: ``"val_loss"`` or ``"val_<metric name>"`` of a configured
+            metric; defaults to ``run_config.monitor``.
+        direction: ``"minimize"``/``"maximize"``; must match the metric's own
+            direction (defaults to it).
+        seed_aggregate: ``"mean"``, ``"mean_std"`` or ``"worst"``, see
+            :func:`aggregate_seeds`.
     """
     if objective not in OBJECTIVES:
         raise ValueError(f"objective must be one of {OBJECTIVES}, got '{objective}'")
+    metric = metric or run_config.monitor
+    mode = MetricRegistry(run_config.metrics).monitor_mode(metric)
+    if direction is not None and direction != ("minimize" if mode == "min" else "maximize"):
+        raise ValueError(
+            f"direction '{direction}' contradicts metric '{metric}' (improves when {mode})"
+        )
     project = run_config.project
     device = run_config.device
     seeds = run_config.seeds
@@ -729,6 +775,7 @@ def run(
                     patience=run_config.early_stopping_config.patience,
                     mode=run_config.early_stopping_config.mode,
                     min_delta=run_config.early_stopping_config.min_delta,
+                    monitor=run_config.monitor,
                 )
                 if resumed_ckpt is not None and "early_stopping_state" in resumed_ckpt:
                     early_stopping_cb.load_state_dict(
@@ -740,6 +787,7 @@ def run(
                 # + epoch) and applies the pruner, if any.
                 callbacks_list.append(PrunerCallback(
                     pruner, trial, seed, step_offset=seed_idx * run_config.epochs,
+                    monitor=metric, maximize=mode == "max",
                 ))
 
             # CheckpointManager controls best.pt + periodic snapshots (opt-in).
@@ -769,7 +817,7 @@ def run(
             best_path = f"{run_path}/best_weights.pt"
             if use_best:
                 callbacks_list.append(BestWeightsCallback(
-                    best_path, resume=resumed_ckpt is not None,
+                    best_path, resume=resumed_ckpt is not None, monitor=metric, mode=mode,
                 ))
 
             callback_runner = CallbackRunner(callbacks_list)
@@ -841,15 +889,23 @@ def run(
             # Save provenance
             save_provenance(run_path, run_config, model, device, start_time, end_time)
 
-            # Mark seed as complete. best_val_loss comes from the full CSV
-            # history (kept across --resume); a diverged seed stays inf.
-            best_val_loss = (
-                best_val_loss_from_csv(f"{run_path}/metrics.csv")
-                if math.isfinite(val_loss) else math.inf
-            )
-            manifest.mark_complete(
-                seed, val_loss, metrics={"best_val_loss": best_val_loss},
-            )
+            # Mark seed as complete with the final/best value of the objective
+            # metric from the full CSV history (kept across --resume). A
+            # diverged seed counts as the worst possible value.
+            worst = math.inf if mode == "min" else -math.inf
+            if math.isfinite(val_loss):
+                final_m, best_m = final_and_best(
+                    csv_column(f"{run_path}/metrics.csv", metric), mode)
+                best_val_loss = final_and_best(
+                    csv_column(f"{run_path}/metrics.csv", "val_loss"), "min")[1]
+            else:
+                final_m = best_m = worst
+                best_val_loss = math.inf
+            manifest.mark_complete(seed, val_loss, metrics={
+                "best_val_loss": best_val_loss,
+                f"final_{metric}": final_m,
+                f"best_{metric}": best_m,
+            })
 
             if use_wandb:
                 wandb.finish()
@@ -890,9 +946,8 @@ def run(
             elif not trial_finished and hasattr(pruner, "discard_trial"):
                 pruner.discard_trial(trial.number)
 
-    if objective == "best":
-        return manifest.get_mean("best_val_loss")
-    return manifest.get_mean("val_loss")
+    values = manifest.get_values(f"{objective}_{metric}")
+    return aggregate_seeds(values, mode, seed_aggregate)
 
 
 SPLITS = ("train", "val", "test")
@@ -917,27 +972,13 @@ def evaluate_group(project, group_name, split="test", device="cpu", seeds=None,
             f"data function '{config.data}' returns no test split; return "
             "(train, val, test) to evaluate on held-out data"
         )
-    criterion = config.create_criterion()
-    per_seed = {}
-    for seed in (seeds if seeds is not None else config.seeds):
-        if not os.path.exists(f"runs/{project}/{group_name}/{seed}/model.pt"):
-            per_seed[str(seed)] = None  # diverged before any finite epoch
-            continue
-        model, _ = load_model(project, group_name, seed)
-        per_seed[str(seed)] = evaluate_model(
-            model.to(device), dataset, criterion, device=device,
-            batch_size=config.batch_size, metric_names=config.metrics,
-        )
-    results = list(per_seed.values())
-    present = next((r for r in results if r is not None), {})
-    keys = ["loss"] + [m for m in present if m not in ("loss", "n")]
-    # A seed without model.pt counts as inf (diverged), like run()'s objective.
-    summary = {
-        key: summarize([r[key] if r is not None else math.inf for r in results])
-        for key in keys
+    per_seed = {
+        str(seed): _evaluate_saved(project, group_name, seed, dataset, device)
+        for seed in (seeds if seeds is not None else config.seeds)
     }
     return {"project": project, "group": group_name, "split": split,
-            "n_samples": len(dataset), "seeds": per_seed, "summary": summary}
+            "n_samples": len(dataset), "seeds": per_seed,
+            "summary": _summarize_results(per_seed)}
 
 
 def fresh_seeds(n: int, exclude, salt: int) -> list[int]:
@@ -952,65 +993,178 @@ def fresh_seeds(n: int, exclude, salt: int) -> list[int]:
     return out
 
 
+def _cv_folds(ds_train, ds_val, k: int, seed: int):
+    """``k`` (train, val) folds over train+val, deterministic in ``seed``.
+
+    Subsets of the same base dataset (the usual ``random_split`` output) are
+    merged into one ``Subset`` so tensor data keeps the fast loader path.
+    """
+    from torch.utils.data import ConcatDataset, Subset
+    if (isinstance(ds_train, Subset) and isinstance(ds_val, Subset)
+            and ds_train.dataset is ds_val.dataset):
+        base = ds_train.dataset
+        pool = list(ds_train.indices) + list(ds_val.indices)
+    else:
+        base = ConcatDataset([ds_train, ds_val])
+        pool = list(range(len(base)))
+    perm = torch.randperm(len(pool), generator=torch.Generator().manual_seed(seed)).tolist()
+    shuffled = [pool[i] for i in perm]
+    folds = [shuffled[f::k] for f in range(k)]
+    return [
+        (Subset(base, [i for g, fold in enumerate(folds) if g != f for i in fold]),
+         Subset(base, folds[f]))
+        for f in range(k)
+    ]
+
+
+def _seed_spread(values, mode: str) -> float:
+    """How far the worst seed is from the median, relative to the median
+    (``inf`` when a seed diverged)."""
+    vals = sorted(float(v) for v in values)
+    if not vals or not all(math.isfinite(v) for v in vals):
+        return math.inf
+    n = len(vals)
+    median = vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
+    worst = vals[-1] if mode == "min" else vals[0]
+    return abs(worst - median) / abs(median) if median != 0 else math.inf
+
+
+UNSTABLE_SPREAD = 1.0  # worst seed more than 2x as far off as the median value
+
+
+def _evaluate_saved(project, group, seed, dataset, device):
+    """Evaluate ``runs/<project>/<group>/<seed>/model.pt`` (None if absent,
+    i.e. the seed diverged before any finite epoch) with its own config."""
+    if not os.path.exists(f"runs/{project}/{group}/{seed}/model.pt"):
+        return None
+    model, config = load_model(project, group, seed)
+    return evaluate_model(model.to(device), dataset, config.create_criterion(),
+                          device=device, batch_size=config.batch_size,
+                          metric_names=config.metrics)
+
+
+def _summarize_results(per_unit: dict) -> dict:
+    """mean/std/CI per key over seed or fold results (missing = diverged)."""
+    results = list(per_unit.values())
+    present = next((r for r in results if r is not None), {})
+    keys = ["loss"] + [m for m in present if m not in ("loss", "n")]
+    return {k: summarize([r[k] if r is not None else math.inf for r in results])
+            for k in keys}
+
+
 def finalize_study(base_config: RunConfig, opt_config, study, top_k: int = 3,
-                   seeds=None, n_seeds: int = 5, device=None, out_path=None) -> dict:
-    """Re-train the top-k HPO trials on fresh seeds and evaluate them.
+                   seeds=None, n_seeds: int = 5, device=None, out_path=None,
+                   cv_folds: int = 0) -> dict:
+    """Re-train the top-k HPO trials on fresh seeds, select one, test it.
 
-    The study's best value is the minimum over many noisy trials evaluated on
+    The study's best value is the best over many noisy trials evaluated on
     the same seeds and the same validation split, so it is optimistically
-    biased (winner's curse). This re-trains each of the ``top_k`` completed
-    trials with seeds the study never used (project ``<project>_Final``),
-    ranks them by the fresh-seed validation loss, and reports the held-out
-    test loss (and metrics) of every candidate with mean / std / 95% CI.
-    Select on ``val``; ``test`` is the unbiased estimate of the selected one.
+    biased (winner's curse). For each of the ``top_k`` completed trials this
+    re-trains the configuration with seeds the study never used (project
+    ``<project>_Final``) and scores it on validation data with the study's
+    ``metric``, ``direction`` and ``seed_aggregate``. The best score is
+    selected, and **only the selected trial** is evaluated on the test split,
+    so the test estimate cannot leak into the choice.
 
-    Re-running resumes: seeds already completed in ``<project>_Final`` are
-    skipped. The report is written to ``out_path`` (default
-    ``runs/<project>_Final/finalize_<study>.json``).
+    ``cv_folds=K`` (K >= 2) replaces the fixed validation split by K-fold
+    cross-validation over train+val: fold ``f`` trains on the other folds with
+    fresh seed ``f`` and scores on fold ``f``, so every train+val sample
+    contributes to the selection score. Candidates whose worst seed/fold is
+    far off the median (``seed_spread > 1``) are flagged ``unstable``.
+
+    Re-running resumes completed seeds. The report is written to
+    ``out_path`` (default ``runs/<project>_Final/finalize_<study>.json``).
     """
     import json
-    if opt_config.direction != "minimize":
-        raise ValueError("finalize_study ranks by validation loss; direction must be minimize")
+    metric = opt_config.metric
+    mode = MetricRegistry(base_config.metrics).monitor_mode(metric)
+    key = "loss" if metric == "val_loss" else metric[len("val_"):]
+    worst = math.inf if mode == "min" else -math.inf
+    better = (lambda a, b: a < b) if mode == "min" else (lambda a, b: a > b)
+
     complete = [
         t for t in study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
         if t.value is not None and math.isfinite(t.value)
     ]
     if not complete:
         raise ValueError(f"study '{study.study_name}' has no finite COMPLETE trials")
-    ranked = sorted(complete, key=lambda t: t.value)[:top_k]
-    seeds = list(seeds) if seeds else fresh_seeds(n_seeds, base_config.seeds, opt_config.seed)
+    ranked = sorted(complete, key=lambda t: t.value, reverse=mode == "max")[:top_k]
+    if cv_folds == 1 or cv_folds < 0:
+        raise ValueError("cv_folds must be 0 (fixed validation split) or >= 2")
+    n_needed = cv_folds if cv_folds else n_seeds
+    seeds = list(seeds) if seeds else fresh_seeds(n_needed, base_config.seeds, opt_config.seed)
+    if cv_folds and len(seeds) < cv_folds:
+        raise ValueError(f"cv_folds={cv_folds} needs {cv_folds} seeds, got {len(seeds)}")
     overlap = set(seeds) & set(base_config.seeds)
     if overlap:
         raise ValueError(f"finalize seeds must be fresh; {sorted(overlap)} were used in the study")
 
     project = f"{base_config.project}_Final"
     splits = base_config.load_splits()
-    dl_train, dl_val = build_dataloaders(base_config, splits[0], splits[1])
     eval_device = device or base_config.device
+    folds = _cv_folds(splits[0], splits[1], cv_folds, opt_config.seed) if cv_folds else None
+    if not folds:
+        dl_train, dl_val = build_dataloaders(base_config, splits[0], splits[1])
 
     candidates = []
     for t in ranked:
         cfg = opt_config.trial_run_config(base_config, opt_config.params_of(t), project)
-        cfg = cfg.with_overrides(seeds=seeds, **({"device": device} if device else {}))
+        if device:
+            cfg = cfg.with_overrides(device=device)
         group = f"{cfg.gen_group_name()}[t{t.number}]"
-        run(cfg, dl_train, dl_val, group_name=group, objective=opt_config.objective)
-        entry = {
-            "trial": t.number, "hpo_value": t.value, "params": t.params, "group": group,
-            "val": evaluate_group(project, group, "val", eval_device, seeds, splits),
-            "test": (evaluate_group(project, group, "test", eval_device, seeds, splits)
-                     if splits[2] is not None else None),
-        }
-        entry["val_mean"] = entry["val"]["summary"]["loss"]["mean"]
-        entry["optimism"] = entry["val_mean"] - t.value  # > 0: HPO value was optimistic
-        candidates.append(entry)
+        if folds:
+            groups, per_unit = [], {}
+            for f, (ds_tr, ds_va) in enumerate(folds):
+                cfg_f = cfg.with_overrides(seeds=[seeds[f]])
+                group_f = f"{group}[cv{f}]"
+                run(cfg_f, *build_dataloaders(cfg_f, ds_tr, ds_va), group_name=group_f,
+                    **opt_config.run_kwargs())
+                groups.append(group_f)
+                per_unit[f"fold{f}"] = _evaluate_saved(project, group_f, seeds[f], ds_va,
+                                                       eval_device)
+        else:
+            cfg = cfg.with_overrides(seeds=seeds)
+            run(cfg, dl_train, dl_val, group_name=group, **opt_config.run_kwargs())
+            groups = [group]
+            per_unit = evaluate_group(project, group, "val", eval_device, seeds, splits)["seeds"]
+        values = [r[key] if r is not None else worst for r in per_unit.values()]
+        score = aggregate_seeds(values, mode, opt_config.seed_aggregate)
+        spread = _seed_spread(values, mode)
+        candidates.append({
+            "trial": t.number, "hpo_value": t.value, "params": t.params, "groups": groups,
+            "val": {"per_seed" if not folds else "per_fold": per_unit,
+                    "summary": summarize(values)},
+            "val_score": score,
+            # > 0: the HPO value was optimistic (same metric and aggregation)
+            "optimism": (score - t.value) if mode == "min" else (t.value - score),
+            "seed_spread": spread,
+            "unstable": spread > UNSTABLE_SPREAD,
+        })
 
-    selected = min(candidates, key=lambda e: e["val_mean"])
+    selected = candidates[0]
+    for c in candidates[1:]:
+        if better(c["val_score"], selected["val_score"]):
+            selected = c
+
+    # Test split: only the selected trial, once.
+    selected_test = None
+    if splits[2] is not None:
+        if folds:
+            per_fold = {f"fold{f}": _evaluate_saved(project, g, seeds[f], splits[2], eval_device)
+                        for f, g in enumerate(selected["groups"])}
+            selected_test = {"per_fold": per_fold, "summary": _summarize_results(per_fold)}
+        else:
+            selected_test = evaluate_group(project, selected["groups"][0], "test",
+                                           eval_device, seeds, splits)
+
     report = {
         "study": study.study_name, "project": project, "objective": opt_config.objective,
+        "metric": metric, "direction": opt_config.direction,
+        "seed_aggregate": opt_config.seed_aggregate, "cv_folds": cv_folds,
         "seeds": seeds, "hpo_seeds": list(base_config.seeds),
         "has_test_split": splits[2] is not None,
         "selected_trial": selected["trial"],
-        "selected_test": selected["test"]["summary"] if selected["test"] else None,
+        "selected_test": selected_test,
         "candidates": candidates,
     }
     out_path = out_path or f"runs/{project}/finalize_{study.study_name}.json"

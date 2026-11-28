@@ -35,7 +35,7 @@ The search space is defined in a separate YAML file (e.g., `configs/optimize_tem
 | `float` | `min`, `max` | `log: true` | Continuous; use `log` for orders-of-magnitude ranges |
 | `categorical` | `choices` | — | Explicit list; use for architecture choices |
 
-Here is a complete, well-designed search space for the `SPlus` + `ExpHyperbolicLR` combination (HPO run config):
+The template's own `configs/optimize_template.yaml` targets its default optimizer, AdamW + `CosineAnnealingLR`: `lr` in `[1e-4, 1e-1]` and `eta_min` in `[1e-7, 1e-4]` (log), `nodes` in `{32, 64, 128}`, `layers` in `[2, 5]`, with `T_max` fixed to `epochs` (see [Template default: AdamW + cosine](#template-default-adamw--cosine)). If you choose `SPlus` + `ExpHyperbolicLR` instead, here is a complete, well-designed search space for that combination (HPO run config):
 
 ```yaml
 # configs/hpo.yaml
@@ -92,9 +92,28 @@ search_space:
 
 ---
 
-## SPlus + ExpHyperbolicLR: Why 10 Epochs Is Enough
+## Template default: AdamW + cosine
 
-This section addresses the most important practical insight in this template.
+`configs/run_template.yaml` uses `torch.optim.AdamW` (`lr: 1e-2`, `weight_decay: 1e-2`) with `torch.optim.lr_scheduler.CosineAnnealingLR` (`T_max: 50` = `epochs`, `eta_min: 1e-6`). Until 2026-11-29 the default was SPlus + ExpHyperbolicLR; both remain supported (`pytorch-optimizer` and `pytorch-scheduler` stay in the requirements, and `OptimizerModeCallback` still switches SPlus and ScheduleFree optimizers between train and eval mode).
+
+The switch followed an equal-budget comparison on the template's regression task (real GPU runs). Each arm ran 2 replicate HPO studies (sampler seeds 42 and 43) of 40 trials × 50 epochs on HPO seeds `[89, 231]`, with the template `PFLPruner`, the same `nodes`/`layers` space, and each optimizer's own `lr` range plus its final-LR parameter (`min_lr` / `eta_min`). `hpo-finalize` then re-trained the top 3 trials of every study on the same 5 fresh seeds (1001 … 5005):
+
+| Arm | Replicate | Best HPO val | Selected trial, fresh val (5 seeds) | Test MSE (95% CI) | Test R² |
+|---|---|---|---|---|---|
+| SPlus + ExpHyperbolicLR | 1 | 0.00389 | 0.00385 ± 0.00066 | 0.00407 ± 0.00079 | 0.9929 |
+| SPlus + ExpHyperbolicLR | 2 | 0.00446 | 0.00622 ± 0.00104 | 0.00631 ± 0.00123 | 0.9889 |
+| AdamW + cosine | 1 | 0.00250 | 0.00251 ± 0.00002 | 0.00285 ± 0.00005 | 0.9950 |
+| AdamW + cosine | 2 | 0.00251 | 0.00252 ± 0.00003 | 0.00281 ± 0.00003 | 0.9951 |
+
+The data's noise floor is 0.0025 (noise σ = 0.05). AdamW + cosine reached it in both replicates with about 30× smaller seed-to-seed spread, while the two SPlus replicates disagreed with each other. The best AdamW trials used `lr` ≈ 0.01 and 64 nodes, which the run-template defaults follow. The comparison also shows what `hpo-finalize`'s `seed_spread` catches: in AdamW replicate 2, the second candidate (HPO value 0.00252) had one fresh seed at 0.0157 against about 0.0025 for the others.
+
+This result is for the template's small MLP regression task; for other models SPlus may still be the better choice, so compare on your own task (an HPO per optimizer plus `hpo-finalize` with the same fresh seeds) before switching.
+
+---
+
+## If You Use SPlus + ExpHyperbolicLR: Why 10 Epochs Is Enough
+
+This section applies when you choose SPlus + ExpHyperbolicLR (the template default before 2026-11-29).
 
 ### SPlus: wide lr range is correct
 
@@ -102,7 +121,7 @@ SPlus (from `pytorch_optimizer`) is a second-order-inspired optimizer that appli
 
 This is why the HPO range for `lr` must be `[1e-3, 1e+0]` (log scale). If you narrow it to `[1e-5, 1e-2]` — a reasonable range for Adam — you will miss the effective region entirely and HPO will return a suboptimal result. Do not change this range.
 
-The template's own regression task shows how large the effect is (SPlus + ExpHyperbolicLR MLP, 50 epochs, data noise floor 0.0025). The previous `run_template.yaml` default `lr: 1e-3` trained to a validation loss of 0.74 (R² about 0). On 5 fresh seeds per candidate, `lr: 0.1` reached 0.0254 ± 0.0042 (R² 0.951), `lr: 0.3` 0.0085 ± 0.0016 (R² 0.984, test 0.0089), and `lr: 0.5` 0.0071 ± 0.0039 with one seed at 0.0137. The template now uses `lr: 0.3` (lower seed variance than 0.5) and `upper_bound: 400`. In HPO, the previous search range `[1e-3, 1e-2]` put the best trial at its `1e-2` upper edge with only R² 0.08 (val 0.49); `[1e-3, 0.3]` reached 0.0069 with `lr` 0.27, still at the edge; `[0.03, 3]` reached 0.0045 with `lr` 0.67, inside the range. `configs/optimize_template.yaml` therefore searches `lr` in `[1e-2, 1.0]` (log) and `layers` in `[2, 5]`. It does not search `upper_bound`: in the two wide-`lr` studies the fANOVA importances were `lr` 0.726 / `min_lr` 0.272 / `layers` 0.001 / `upper_bound` 0.001 / `nodes` 0.000 and `lr` 0.744 / `min_lr` 0.110 / `nodes` 0.104 / `layers` 0.041 / `upper_bound` 0.000, so the best trials sitting at its upper edge were noise. It stays fixed in the run config, as the next section explains.
+The template's regression task shows how large the effect is (SPlus + ExpHyperbolicLR MLP, 50 epochs, data noise floor 0.0025). The original `run_template.yaml` default `lr: 1e-3` trained to a validation loss of 0.74 (R² about 0). On 5 fresh seeds per candidate, `lr: 0.1` reached 0.0254 ± 0.0042 (R² 0.951), `lr: 0.3` 0.0085 ± 0.0016 (R² 0.984, test 0.0089), and `lr: 0.5` 0.0071 ± 0.0039 with one seed at 0.0137; `lr: 0.3` with `upper_bound: 400` is a good SPlus starting point for this kind of MLP. In HPO, the search range `[1e-3, 1e-2]` put the best trial at its `1e-2` upper edge with only R² 0.08 (val 0.49); `[1e-3, 0.3]` reached 0.0069 with `lr` 0.27, still at the edge; `[0.03, 3]` reached 0.0045 with `lr` 0.67, inside the range. For SPlus on this task, search `lr` in `[1e-2, 1.0]` (log) and keep `upper_bound` fixed: in the two wide-`lr` studies the fANOVA importances were `lr` 0.726 / `min_lr` 0.272 / `layers` 0.001 / `upper_bound` 0.001 / `nodes` 0.000 and `lr` 0.744 / `min_lr` 0.110 / `nodes` 0.104 / `layers` 0.041 / `upper_bound` 0.000, so the best trials sitting at its upper edge were noise.
 
 ### ExpHyperbolicLR: epoch-insensitive ordering
 
@@ -190,7 +209,18 @@ pruner:
 
 ### Objective
 
-`objective: final` (default) optimizes the seed-averaged validation loss of the **last** trained epoch. `objective: best` uses each seed's **lowest** validation loss (taken from `metrics.csv`), and also turns on the best-epoch restore: `model.pt` of every trial seed holds that lowest-loss epoch (see `restore_best_weights` in Chapter 2), so the saved model matches the reported value. Use `best` when early stopping is enabled, since `final` would otherwise score the epoch at which patience ran out. A diverged seed counts as `inf` either way.
+The trial value is defined by four optimize-config fields, which `OptimizeConfig.run_kwargs()` passes to `util.run`:
+
+- `metric`: `val_loss` (default) or `val_<name>` of a metric in the run config's `metrics:` list, e.g. `val_r2` or `val_accuracy`. `run()` rejects a metric the run does not produce.
+- `direction`: `minimize` or `maximize`; it must match the metric's own direction (`Metric.greater_is_better`), so `val_r2` and `val_accuracy` need `maximize`. A mismatch raises `ValueError` in `run()`.
+- `objective`: `final` (default) scores each seed by the metric at its **last** trained epoch; `best` by its **best** epoch (from `metrics.csv`), and also turns on the best-epoch restore: `model.pt` of every trial seed holds that epoch (see `restore_best_weights` in Chapter 2), so the saved model matches the reported value. Use `best` when early stopping is enabled, since `final` would otherwise score the epoch at which patience ran out.
+- `seed_aggregate`: how per-seed values become the trial value. `mean` (default); `mean_std`, the mean plus one sample standard deviation towards the worse side; or `worst`, the worst seed. `util.aggregate_seeds(values, mode, how)` implements it.
+
+A diverged seed counts as the worst possible value (`inf` when minimizing, `-inf` when maximizing), and so does a seed without a recorded value. Per seed, `seed_manifest.json` stores `best_val_loss`, `final_<metric>` and `best_<metric>` (read from `metrics.csv` with `util.csv_column` and `util.final_and_best`); `SeedManifest.get_values(key)` returns them, mapping the `val_loss` keys of seeds recorded by older template versions.
+
+**Why `mean_std` or `worst`?** With few seeds per trial, a configuration that is good on average but fragile can win the study. In the template HPO, a trial with HPO value 0.005 (rank 3, 2 seeds) gave 0.0275 ± 0.040 on 3 fresh seeds. `mean_std` penalizes such seed spread; `worst` is stricter. Both need at least 2 HPO seeds to have any effect (`mean_std` uses std 0 for a single seed). `hpo-finalize` scores its candidates with the same aggregation.
+
+For `maximize` studies, `hpo-report` sorts trials from the highest value, and the `PFLPruner` receives the negated metric, so its "worse than every top-K trial" rule applies unchanged.
 
 ---
 
@@ -253,7 +283,7 @@ Caveats:
 - **Best trial**: the winning configuration on the HPO seeds. Treat it as a candidate, not a result: confirm it with `hpo-finalize`.
 - **Parameter importance** (fANOVA): which parameters explain the most variance in trial outcomes. If one parameter dominates (>0.7), concentrate your next search around it. If all parameters are roughly equal, the search space is well-balanced. With fewer than 30 completed trials the ranking is unstable. Optuna's fANOVA needs scikit-learn (in `requirements.txt` and `install_requirements.sh`); earlier versions swallowed the `ImportError` and silently showed no importances.
 - **Boundary warnings**: if the best value is within 5% of a search bound, the optimum may lie outside your current range. Widen the bound in that direction and re-run HPO. For `log: true` parameters the 5% margin is measured in log space (for `[1e-7, 1e-3]`, the lower margin ends near `1.6e-7`); with a linear margin, values such as `min_lr = 6.7e-6` were wrongly reported as "at the LOWER boundary" of `[1e-7, 1e-3]`. Parameters with a non-positive lower bound use the linear margin.
-- **Top-K table**: compare the top trials. If they cluster tightly in one parameter (e.g., all top trials have `layers=4`), that parameter is well-determined. Use it as a fixed value in future runs. The `seed std (n)` column is the sample standard deviation of the trial's per-seed objective over its `n` seeds (read from `runs/<db name>/<group>/seed_manifest.json`; with `--opt-config` it follows the study's `objective`). It is `n/a` for single-seed trials, as in this `seeds: [42]` example: the HPO itself then says nothing about seed noise, which is one more reason to run `hpo-finalize`.
+- **Top-K table**: compare the top trials (sorted best first in the study direction). If they cluster tightly in one parameter (e.g., all top trials have `layers=4`), that parameter is well-determined. Use it as a fixed value in future runs. The `seed std (n)` column is the sample standard deviation of the trial's per-seed objective over its `n` seeds (manifest key `<objective>_<metric>` from `runs/<db name>/<group>/seed_manifest.json`; without `--opt-config` it uses `final_val_loss`). It is `n/a` for single-seed trials, as in this `seeds: [42]` example: the HPO itself then says nothing about seed noise, which is one more reason to run `hpo-finalize`.
 - **Caveats**: printed when importance is unavailable (with the error, e.g. a missing scikit-learn), when importance comes from fewer than 30 completed trials, and when the gap between the best and the runner-up is smaller than 2 standard errors of the best trial's seed mean (the two are not distinguishable). The last caveat is always shown: the best value is optimistic.
 
 With `--json`, the same information is printed as plain JSON (`top_k` entries carry `seed_std` and `n_seeds`; caveats are in `notes`).
@@ -262,7 +292,7 @@ With `--json`, the same information is printed as plain JSON (`top_k` entries ca
 
 ## Finalizing HPO: Fresh Seeds and the Test Split
 
-The study's best value is the minimum over many trials, each evaluated on the same seeds and the same validation split. Every value contains noise, and taking the minimum selects for favourable noise, so the best value is biased low and the best trial is partly the luckiest one (the winner's curse). The validation split is also no longer independent: it has driven pruning, the sampler, and the selection.
+The study's best value is the best over many trials, each evaluated on the same seeds and the same validation split. Every value contains noise, and taking the best selects for favourable noise, so the best value is optimistic and the best trial is partly the luckiest one (the winner's curse). The validation split is also no longer independent: it has driven pruning, the sampler, and the selection.
 
 `hpo-finalize` separates selection from reporting:
 
@@ -271,26 +301,35 @@ python -m cli hpo-finalize configs/run.yaml configs/hpo.yaml --top-k 3 --n-seeds
 
 # Explicit seeds (must not overlap the run config's seeds)
 python -m cli hpo-finalize configs/run.yaml configs/hpo.yaml --seeds 101,202,303
+
+# 5-fold cross-validation over train+val for the selection score
+python -m cli hpo-finalize configs/run.yaml configs/hpo.yaml --top-k 3 --cv-folds 5
 ```
 
-1. It loads the study (`<project>_Opt.db`, `study_name` from the optimize config) and takes the `top_k` COMPLETE trials with finite values.
-2. Each trial's run config is rebuilt with `OptimizeConfig.params_of` + `trial_run_config` and re-trained on fresh seeds: `n_seeds` deterministic seeds derived from the optimize config's `seed` and disjoint from the HPO seeds (or `--seeds`; overlap is an error). Runs go to project `<project>_Final`, group `<group>[t<trial>]`, with the study's `objective`.
-3. Each candidate is evaluated on the validation and test splits for every fresh seed (`util.evaluate_group`).
-4. Candidates are ranked by the fresh-seed **validation** mean; the lowest is selected. Its **test** loss is the estimate to report.
+1. It loads the study (`<project>_Opt.db`, `study_name` from the optimize config) and takes the `top_k` COMPLETE trials with finite values, best first in the study direction.
+2. Each trial's run config is rebuilt with `OptimizeConfig.params_of` + `trial_run_config` and re-trained on fresh seeds: `n_seeds` deterministic seeds derived from the optimize config's `seed` and disjoint from the HPO seeds (or `--seeds`; overlap is an error). Runs go to project `<project>_Final`, group `<group>[t<trial>]`, with the study's `objective`, `metric`, `direction` and `seed_aggregate`.
+3. Each candidate's saved models are evaluated on the validation split. Its `val_score` aggregates the per-seed values of the study `metric` with the study's `seed_aggregate`.
+4. The candidate with the best `val_score` is selected. **Only the selected trial is evaluated on the test split** (`selected_test`), so the test split cannot influence the choice.
 
 ```
-       hpo-finalize: MyProject_HPO (fresh seeds [...])
-┌───────┬───────────┬────────────────────────┬───────────┬──────────────────────┐
-│ trial │ HPO value │ fresh val (mean ± std) │ optimism  │ test (mean ± 95% CI) │
-├───────┼───────────┼────────────────────────┼───────────┼──────────────────────┤
-│ 23 *  │  0.000389 │  0.000402 ± 3.1e-05    │ +1.3e-05  │  0.000410 ± 4.0e-05  │
-│ 17    │  0.000312 │  0.000417 ± 4.4e-05    │ +0.000105 │  0.000425 ± 5.1e-05  │
-│  8    │  0.000401 │  0.000431 ± 5.0e-05    │ +3e-05    │  0.000437 ± 6.2e-05  │
-└───────┴───────────┴────────────────────────┴───────────┴──────────────────────┘
-* selected on fresh-seed val. Report: runs/MyProject_Final/finalize_MyProject_HPO.json
+   hpo-finalize: MyProject_HPO — val_loss (minimize, mean), fresh seeds
+┌───────┬───────────┬─────────────────────┬───────────┬───────────┬───────────────────┐
+│ trial │ HPO value │ val (mean ± std)    │ val score │ optimism  │ worst-seed spread │
+├───────┼───────────┼─────────────────────┼───────────┼───────────┼───────────────────┤
+│ 23 *  │  0.000389 │ 0.000402 ± 3.1e-05  │  0.000402 │ +1.3e-05  │              0.12 │
+│ 17    │  0.000312 │ 0.000417 ± 4.4e-05  │  0.000417 │ +0.000105 │              0.19 │
+│  8    │  0.000401 │ 0.000613 ± 0.00042  │  0.000613 │ +0.000212 │     1.84 UNSTABLE │
+└───────┴───────────┴─────────────────────┴───────────┴───────────┴───────────────────┘
+* selected on validation (seeds [...]).
+Selected trial test (mean ± 95% CI): loss 0.00041 ± 4e-05
+Report: runs/MyProject_Final/finalize_MyProject_HPO.json
 ```
 
-`optimism` is the fresh validation mean minus the HPO value. A large positive value for the HPO winner means its HPO value was mostly luck; in the example the runner-up is selected instead. If the data function returns no test split, the test column reads `no test split` and only the validation ranking is available. Re-running the command resumes: seeds already completed in `<project>_Final` are skipped. The JSON report contains every candidate's per-seed results and summaries, the selected trial, and its test summary (`selected_test`). From Python, call `util.finalize_study(base_config, opt_config, study, top_k=3, n_seeds=5)`.
+- `optimism` is sign-normalized so that a positive value always means the HPO value was optimistic: `val_score − HPO value` when minimizing, `HPO value − val_score` when maximizing. A large positive value for the HPO winner means its HPO value was mostly luck; in the example the runner-up is selected instead.
+- `worst-seed spread` (`seed_spread`) is `|worst − median| / |median|` over the candidate's seeds (or folds); above `util.UNSTABLE_SPREAD` (1.0; for a positive loss, the worst seed is more than twice the median) the candidate is flagged `unstable`. A diverged seed gives an infinite spread. An unstable candidate can still be selected if its score is best; consider `seed_aggregate: mean_std` or `worst` when that happens.
+- **Cross-validation** (`--cv-folds K`, `K >= 2`, `finalize_study(cv_folds=K)`): instead of the fixed validation split, train+val is split into `K` folds, deterministic in the optimize config's `seed` (`util._cv_folds`; subsets of one dataset are merged into one `Subset`, so tensor data keeps the fast loader). Fold `f` trains on the other folds with fresh seed `f` and is scored on fold `f` (groups `<group>[t<trial>][cv<f>]`), so every train+val sample contributes to the selection score and `val_score` aggregates over folds. For the selected trial, its `K` fold models are evaluated on the test split. `K` fresh seeds are needed; `--n-seeds` is ignored.
+
+If the data function returns no test split, `selected_test` is `null` and only the validation ranking is available. Re-running the command resumes: seeds already completed in `<project>_Final` are skipped. The JSON report contains `metric`, `direction`, `seed_aggregate`, `cv_folds`, the seeds, `selected_trial`, `selected_test`, and per candidate `groups`, `val.per_seed` (or `val.per_fold`), `val.summary`, `val_score`, `optimism`, `seed_spread` and `unstable`. From Python, call `util.finalize_study(base_config, opt_config, study, top_k=3, n_seeds=5, cv_folds=0)`.
 
 {: .note }
 Use the test split once. Choosing among models by test loss, or going back to HPO after looking at it, makes the test estimate optimistic in the same way.
@@ -347,7 +386,7 @@ The HPO monitor has four tabs, navigable with `←→` or `Tab`:
 
 Once HPO completes and you have analyzed the results, create `best.yaml` for the final multi-seed run from the trial selected by `hpo-finalize` (or the HPO best trial if you skipped it).
 
-Start from your HPO run config and make the following changes:
+Start from your HPO run config and make the following changes. The example continues the SPlus + ExpHyperbolicLR setup from above; with the template default AdamW + cosine, copy `lr`, `eta_min` (and `layers`/`nodes`) from the selected trial instead and set `scheduler_config.T_max` to the final `epochs`.
 
 ```yaml
 # best.yaml — final training run after HPO

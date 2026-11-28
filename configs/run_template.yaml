@@ -2,8 +2,8 @@ project: PyTorch_Template
 device: cuda:0
 wandb: true  # wandb logging on/off (TUI monitor is always available)
 net: model.MLP
-optimizer: pytorch_optimizer.SPlus
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+optimizer: torch.optim.AdamW  # equal-budget HPO on this task: test MSE 0.0028 vs 0.0041-0.0063 for SPlus+ExpHyperbolicLR
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 epochs: 50
 batch_size: 256
 seeds: [89, 231, 928, 814, 269]
@@ -11,12 +11,11 @@ net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 3.e-1 # SPlus takes normalized steps: lr 1e-3 barely trains this MLP (val 0.74, R2 ~0); 0.3 -> R2 0.98. Must contain dot for float
-  eps: 1.e-10
+  lr: 1.e-2 # Must contain dot for float
+  weight_decay: 1.e-2
 scheduler_config:
-  total_steps: 50
-  upper_bound: 400
-  min_lr: 1.e-5
+  T_max: 50  # = epochs (the scheduler steps once per epoch)
+  eta_min: 1.e-6
 criterion: torch.nn.MSELoss
 criterion_config: {}
 metrics: []  # extra validation metrics logged as val_<name>: mse, mae, r2, accuracy, or module.Class

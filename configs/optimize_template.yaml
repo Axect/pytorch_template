@@ -3,7 +3,8 @@ trials: 20
 seed: 42
 metric: val_loss
 direction: minimize
-objective: final  # 'final' (last-epoch val_loss) or 'best' (lowest val_loss per seed)
+objective: final  # 'final' (last-epoch value) or 'best' (best value per seed)
+seed_aggregate: mean  # 'mean', 'mean_std' (penalize seed-fragile configs) or 'worst'
 
 sampler:
   name: optuna.samplers.TPESampler
@@ -35,13 +36,11 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-2   # SPlus: best trials at lr 0.25-0.7; within 1e-3..1e-2 the best reached only R2 0.08
-      max: 1.e+0
+      min: 1.e-4
+      max: 1.e-1
       log: true
   scheduler_config:
-    # upper_bound is not searched: fANOVA importance 0.00 in both studies with
-    # wider lr ranges; the run config fixes it (400).
-    min_lr:
+    eta_min:
       type: float
       min: 1.e-7
       max: 1.e-4

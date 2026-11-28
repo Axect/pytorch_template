@@ -201,24 +201,34 @@ def test_restore_best_weights_saves_lowest_val_epoch(tmp_path, monkeypatch):
 # HPO finalization on fresh seeds
 # ---------------------------------------------------------------------------
 
-def test_finalize_study_retrains_top_trials_on_fresh_seeds(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    base = _small_cfg(epochs=2, seeds=[1, 2], metrics=["mae"])
-    opt = OptimizeConfig(
-        study_name="s", trials=3, seed=0, metric="val_loss", direction="minimize",
-        sampler={"name": "optuna.samplers.RandomSampler"},
-        search_space={"optimizer_config": {
-            "lr": {"type": "float", "min": 1e-3, "max": 1e-2, "log": True}}},
-    )
+def _study(base, opt, tmp_path):
     study = opt.create_study(project=f"{base.project}_Opt")
     tr, va, _ = base.load_splits()
     dl_train, dl_val = build_dataloaders(base, tr, va)
 
     def objective(trial):
         cfg = opt.trial_run_config(base, opt.suggest_params(trial), f"{base.project}_Opt")
-        return run(cfg, dl_train, dl_val, group_name=f"g[{trial.number}]", trial=trial)
+        return run(cfg, dl_train, dl_val, group_name=f"g[{trial.number}]", trial=trial,
+                   **opt.run_kwargs())
 
-    study.optimize(objective, n_trials=3)
+    study.optimize(objective, n_trials=opt.trials)
+    return study
+
+
+def _opt(**kw):
+    over = dict(study_name="s", trials=3, seed=0, metric="val_loss", direction="minimize",
+                sampler={"name": "optuna.samplers.RandomSampler"},
+                search_space={"optimizer_config": {
+                    "lr": {"type": "float", "min": 1e-3, "max": 1e-2, "log": True}}})
+    over.update(kw)
+    return OptimizeConfig(**over)
+
+
+def test_finalize_study_retrains_top_trials_on_fresh_seeds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    base = _small_cfg(epochs=2, seeds=[1, 2], metrics=["mae"])
+    opt = _opt()
+    study = _study(base, opt, tmp_path)
     report = finalize_study(base, opt, study, top_k=2, n_seeds=2)
 
     assert len(report["candidates"]) == 2
@@ -226,10 +236,115 @@ def test_finalize_study_retrains_top_trials_on_fresh_seeds(tmp_path, monkeypatch
     best_two = sorted(t.value for t in study.trials)[:2]
     assert [c["hpo_value"] for c in report["candidates"]] == best_two
     for c in report["candidates"]:
-        assert set(c["val"]["seeds"]) == {str(s) for s in report["seeds"]}
-        assert c["test"]["summary"]["loss"]["n"] == 2
-        assert "mae" in c["test"]["summary"]
+        assert set(c["val"]["per_seed"]) == {str(s) for s in report["seeds"]}
+        assert "test" not in c                      # test only for the selection
         assert math.isfinite(c["optimism"])
     assert report["selected_trial"] == min(
-        report["candidates"], key=lambda c: c["val_mean"])["trial"]
+        report["candidates"], key=lambda c: c["val_score"])["trial"]
+    assert report["selected_test"]["summary"]["loss"]["n"] == 2
+    assert "mae" in report["selected_test"]["summary"]
     assert (tmp_path / report["path"]).exists()
+
+
+def test_finalize_maximize_metric_with_cv(tmp_path, monkeypatch):
+    """val_r2 / maximize: ranking, selection and CV folds over train+val."""
+    monkeypatch.chdir(tmp_path)
+    base = _small_cfg(epochs=2, seeds=[1], metrics=["r2"], monitor="val_r2")
+    opt = _opt(metric="val_r2", direction="maximize")
+    study = _study(base, opt, tmp_path)
+    report = finalize_study(base, opt, study, top_k=2, cv_folds=3)
+
+    best_two = sorted((t.value for t in study.trials), reverse=True)[:2]
+    assert [c["hpo_value"] for c in report["candidates"]] == best_two
+    for c in report["candidates"]:
+        assert set(c["val"]["per_fold"]) == {"fold0", "fold1", "fold2"}
+        assert len(c["groups"]) == 3
+    assert report["selected_trial"] == max(
+        report["candidates"], key=lambda c: c["val_score"])["trial"]
+    assert set(report["selected_test"]["per_fold"]) == {"fold0", "fold1", "fold2"}
+
+
+def test_cv_folds_partition_train_and_val():
+    from util import _cv_folds
+    tr, va, _ = load_data(n=100)
+    folds = _cv_folds(tr, va, 4, seed=0)
+    pool = set(tr.indices) | set(va.indices)
+    held_out = [set(v.indices) for _, v in folds]
+    assert set().union(*held_out) == pool and sum(map(len, held_out)) == len(pool)
+    for t, v in folds:
+        assert not set(t.indices) & set(v.indices)
+        assert set(t.indices) | set(v.indices) == pool
+
+
+@pytest.mark.parametrize("mode,how,expected", [
+    ("min", "mean", 2.0), ("min", "mean_std", 3.0), ("min", "worst", 3.0),
+    ("max", "mean_std", 1.0), ("max", "worst", 1.0),
+])
+def test_aggregate_seeds(mode, how, expected):
+    from util import aggregate_seeds
+    assert aggregate_seeds([1.0, 2.0, 3.0], mode, how) == pytest.approx(expected)
+
+
+def test_aggregate_seeds_diverged_is_worst():
+    from util import aggregate_seeds
+    assert aggregate_seeds([1.0, math.inf], "min") == math.inf
+    assert aggregate_seeds([0.9, math.nan], "max") == -math.inf
+
+
+def test_seed_spread_flags_fragile_configs():
+    from util import _seed_spread, UNSTABLE_SPREAD
+    assert _seed_spread([0.005, 0.0052, 0.07], "min") > UNSTABLE_SPREAD   # one bad seed
+    assert _seed_spread([0.005, 0.0052, 0.0055], "min") < UNSTABLE_SPREAD
+    assert _seed_spread([0.92, 0.93, 0.40], "max") < UNSTABLE_SPREAD      # 0.53/0.92
+
+
+# ---------------------------------------------------------------------------
+# Metric monitors
+# ---------------------------------------------------------------------------
+
+def test_monitor_validation():
+    with pytest.raises(ValueError):
+        _small_cfg(monitor="val_r2")                       # r2 not in metrics
+    with pytest.raises(ValueError):                        # r2 improves upwards
+        _small_cfg(metrics=["r2"], monitor="val_r2",
+                   early_stopping_config={"enabled": True, "mode": "min"})
+    cfg = _small_cfg(metrics=["r2"], monitor="val_r2",
+                     early_stopping_config={"enabled": True, "mode": "max"})
+    assert cfg.monitor_mode == "max"
+
+
+def test_run_maximize_metric_objective(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = _small_cfg(epochs=3, seeds=[1, 2], metrics=["r2"])
+    tr, va, _ = load_data(n=300)
+    value = run(cfg, *build_dataloaders(cfg, tr, va), group_name="g",
+                metric="val_r2", direction="maximize", objective="best")
+    best = [max(float(r["val_r2"]) for r in _rows(tmp_path / "runs" / cfg.project / "g" / s
+                                                    / "metrics.csv")) for s in ("1", "2")]
+    assert value == pytest.approx(sum(best) / 2)
+    with pytest.raises(ValueError):
+        run(cfg, *build_dataloaders(cfg, tr, va), group_name="g2",
+            metric="val_r2", direction="minimize")
+
+
+def test_pruner_callback_negates_maximize_metric():
+    from callbacks import PrunerCallback
+
+    class _Recorder:
+        def __init__(self):
+            self.values = []
+        def report(self, trial_id, seed, epoch, value):
+            self.values.append(value)
+        def should_prune(self):
+            return False
+
+    class _Trial:
+        number = 0
+        def report(self, value, step):
+            pass
+
+    rec = _Recorder()
+    cb = PrunerCallback(rec, _Trial(), seed=1, monitor="val_r2", maximize=True)
+    cb.on_val_end(None, 0, val_loss=0.3, metrics={"val_r2": 0.9})
+    cb.on_val_end(None, 1, val_loss=math.inf, metrics={"val_r2": 0.95})
+    assert rec.values == [-0.9, math.inf]

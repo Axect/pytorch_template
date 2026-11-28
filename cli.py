@@ -111,27 +111,24 @@ def _render_hpo_report(report: dict):
             console.print(f"  [yellow]{note}[/yellow]")
 
 
-def _trial_seed_values(trial, db: str, objective: str = "final") -> list[float]:
-    """Per-seed objective values of an HPO trial from its seed_manifest.json.
+def _trial_seed_values(trial, db: str, key: str = "final_val_loss") -> list[float]:
+    """Per-seed objective values (manifest key ``<objective>_<metric>``) of an
+    HPO trial from its seed_manifest.json.
 
     The HPO project directory is the database name without ``.db``
     (``create_study`` writes ``<project>_Opt.db`` and trains into
     ``runs/<project>_Opt``).
     """
     import os
+    from checkpoint import SeedManifest
     group = trial.user_attrs.get("group_name")
     if not group:
         return []
     project = os.path.splitext(os.path.basename(db))[0]
-    path = os.path.join("runs", project, group, "seed_manifest.json")
-    if not os.path.exists(path):
+    group_path = os.path.join("runs", project, group)
+    if not os.path.exists(os.path.join(group_path, "seed_manifest.json")):
         return []
-    with open(path) as f:
-        seeds = json_lib.load(f).get("completed_seeds", {})
-    if objective == "best":
-        return [float(e.get("metrics", {}).get("best_val_loss", e["val_loss"]))
-                for e in seeds.values()]
-    return [float(e["val_loss"]) for e in seeds.values()]
+    return SeedManifest(group_path).get_values(key)
 
 
 @app.command()
@@ -180,7 +177,7 @@ def train(
 
                 return run(
                     trial_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner,
-                    objective=opt_config.objective,
+                    **opt_config.run_kwargs(),
                 )
 
             study = opt_config.create_study(
@@ -540,7 +537,8 @@ def hpo_report(
                 importance_error = f"{type(e).__name__}: {e}"
 
         opt = OptimizeConfig.from_yaml(opt_config) if opt_config else None
-        objective_kind = opt.objective if opt else "final"
+        seed_key = (f"{opt.objective}_{opt.metric}" if opt else "final_val_loss")
+        maximize = study.direction == optuna.study.StudyDirection.MAXIMIZE
         notes: list[str] = []
         if importance_error:
             notes.append(f"parameter importance unavailable ({importance_error})")
@@ -580,11 +578,11 @@ def hpo_report(
                                     )
 
         # Top-K, with the seed-to-seed spread of each trial's objective
-        sorted_trials = sorted(completed, key=lambda t: t.value)
+        sorted_trials = sorted(completed, key=lambda t: t.value, reverse=maximize)
         top_trials = sorted_trials[:top_k]
         top_rows = []
         for t in top_trials:
-            vals = _trial_seed_values(t, db, objective_kind)
+            vals = _trial_seed_values(t, db, seed_key)
             std = None
             if len(vals) >= 2 and all(math.isfinite(v) for v in vals):
                 m = sum(vals) / len(vals)
@@ -592,7 +590,7 @@ def hpo_report(
             top_rows.append({"number": t.number, "value": t.value, "params": t.params,
                              "seed_std": std, "n_seeds": len(vals)})
         if len(top_rows) >= 2 and top_rows[0]["seed_std"] is not None:
-            gap = top_rows[1]["value"] - top_rows[0]["value"]
+            gap = abs(top_rows[1]["value"] - top_rows[0]["value"])
             sem = top_rows[0]["seed_std"] / math.sqrt(top_rows[0]["n_seeds"])
             if gap < 2 * sem:
                 notes.append(
@@ -600,7 +598,7 @@ def hpo_report(
                     f"errors of the best trial's seed mean ({2 * sem:.3g})"
                 )
         notes.append(
-            "the best value is the minimum over many noisy trials on the same seeds "
+            "the best value is the best over many noisy trials on the same seeds "
             "and validation split, so it is optimistic; run `hpo-finalize` to "
             "re-train the top trials on fresh seeds and report the test split"
         )
@@ -728,14 +726,17 @@ def hpo_finalize(
     top_k: int = typer.Option(3, help="Number of best trials to re-evaluate"),
     n_seeds: int = typer.Option(5, help="Number of fresh seeds per trial"),
     seeds: str = typer.Option(None, help="Comma-separated fresh seeds (overrides --n-seeds)"),
+    cv_folds: int = typer.Option(
+        0, help="K-fold cross-validation over train+val for the selection score (0 = off)"),
     device: str = typer.Option(None, help="Device override (e.g. 'cuda:0')"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
-    """Re-train the top-k HPO trials on fresh seeds; select on val, report test.
+    """Re-train the top-k HPO trials on fresh seeds; select on val, test the pick.
 
     The study's best value is optimistic (best of many noisy trials on the same
-    seeds and validation split). This gives each candidate an independent
-    fresh-seed validation estimate for selection and a held-out test estimate.
+    seeds and validation split). Each candidate gets an independent fresh-seed
+    (or K-fold) validation score with the study's metric and seed aggregation;
+    only the selected trial is evaluated on the test split.
     """
     try:
         import optuna
@@ -751,26 +752,35 @@ def hpo_finalize(
         )
         seed_list = [int(s) for s in seeds.split(",")] if seeds else None
         report = finalize_study(base, opt, study, top_k=top_k, seeds=seed_list,
-                                n_seeds=n_seeds, device=device)
+                                n_seeds=n_seeds, device=device, cv_folds=cv_folds)
         if json_output:
             typer.echo(json_lib.dumps(report, indent=2, default=str))
             return
 
-        table = Table(title=f"hpo-finalize: {report['study']} (fresh seeds {report['seeds']})")
-        for col in ("trial", "HPO value", "fresh val (mean ± std)", "optimism",
-                    "test (mean ± 95% CI)"):
+        unit = f"{report['cv_folds']} folds" if report["cv_folds"] else "fresh seeds"
+        table = Table(title=f"hpo-finalize: {report['study']} — {report['metric']} "
+                            f"({report['direction']}, {report['seed_aggregate']}), {unit}")
+        for col in ("trial", "HPO value", "val (mean ± std)", "val score", "optimism",
+                    "worst-seed spread"):
             table.add_column(col, justify="right")
         for c in report["candidates"]:
-            v = c["val"]["summary"]["loss"]
-            t = c["test"]["summary"]["loss"] if c["test"] else None
+            v = c["val"]["summary"]
             mark = " *" if c["trial"] == report["selected_trial"] else ""
+            spread = f"{c['seed_spread']:.2f}" + (" UNSTABLE" if c["unstable"] else "")
             table.add_row(
                 f"{c['trial']}{mark}", f"{c['hpo_value']:.6g}",
-                f"{v['mean']:.6g} ± {v['std']:.2g}", f"{c['optimism']:+.3g}",
-                f"{t['mean']:.6g} ± {t['ci95']:.2g}" if t else "no test split",
+                f"{v['mean']:.6g} ± {v['std']:.2g}", f"{c['val_score']:.6g}",
+                f"{c['optimism']:+.3g}", spread,
             )
         console.print(table)
-        console.print(f"* selected on fresh-seed val. Report: {report['path']}")
+        console.print(f"* selected on validation (seeds {report['seeds']}).")
+        test = report["selected_test"]
+        if test is None:
+            console.print("[yellow]No test split: the selected trial has no held-out estimate.[/yellow]")
+        else:
+            parts = [f"{k} {s['mean']:.6g} ± {s['ci95']:.2g}" for k, s in test["summary"].items()]
+            console.print("Selected trial test (mean ± 95% CI): " + ", ".join(parts))
+        console.print(f"Report: {report['path']}")
 
     except Exception:
         console.print_exception()

@@ -1,6 +1,6 @@
 # Config Templates Reference
 
-Full annotated YAML templates for each config type. Copy and modify as needed.
+Full annotated YAML templates for each config type. Copy and modify as needed. The templates use the template default optimizer, AdamW + `CosineAnnealingLR`; an SPlus + ExpHyperbolicLR alternative is at the end. Do not switch an existing project's optimizer without the user's agreement.
 
 ---
 
@@ -14,26 +14,25 @@ device: cuda:0                            # cuda:N or cpu
 # ── Model ──
 net: <module.ClassName>                   # e.g., model.MLP, recipes.regression.model.MLP
 net_config:
-  nodes: 64                               # FIXED during HPO — set wide enough
+  nodes: 64                               # HPO may search {32, 64, 128}
   layers: 4                               # HPO tunes this
 
-# ── Optimizer: SPlus ──
-optimizer: pytorch_optimizer.SPlus
+# ── Optimizer: AdamW (template default) ──
+optimizer: torch.optim.AdamW
 optimizer_config:
-  lr: 1.e-1                               # HPO tunes this in [1e-3, 1e+0]
-  eps: 1.e-10
+  lr: 1.e-2                               # HPO tunes this in [1e-4, 1e-1]
+  weight_decay: 1.e-2
 
-# ── Scheduler: ExpHyperbolicLR ──
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+# ── Scheduler: Cosine annealing ──
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 scheduler_config:
-  total_steps: 150                        # Full training scale, NOT synced to HPO epochs
-  upper_bound: 300                        # Must be >= total_steps
-  min_lr: 1.e-6                           # HPO tunes this
+  T_max: 50                               # MUST equal epochs (never searched)
+  eta_min: 1.e-6                          # HPO tunes this
 
 # ── Training ──
-epochs: 10                                # Short for HPO (epoch-insensitive scheduler)
+epochs: 50                                # Cosine compresses into epochs: prefer full-length HPO
 batch_size: 256
-seeds: [42]                               # Single seed for HPO speed
+seeds: [42]                               # Single seed for HPO speed (2+ for seed_aggregate: mean_std)
 
 # ── Loss ──
 criterion: torch.nn.MSELoss
@@ -69,14 +68,16 @@ checkpoint_config:
 study_name: <MODEL>_TPE                   # e.g., FluxNet_TPE
 trials: 50                                # 30-100 depending on search space
 seed: 42
-metric: val_loss
-direction: minimize
+metric: val_loss                          # or val_r2 (needs r2 in run.yaml metrics) ...
+direction: minimize                       # ... with direction: maximize
+objective: final                          # final | best (use best with early stopping)
+seed_aggregate: mean                      # mean | mean_std | worst (per-seed -> trial value)
 
 # ── Sampler ──
 sampler:
   name: optuna.samplers.TPESampler
   kwargs:
-    multivariate: true                    # joint model of interacting params (lr x min_lr)
+    multivariate: true                    # joint model of interacting params (lr x eta_min)
     group: true                           # needed with multivariate for conditional spaces
     constant_liar: true                   # parallel workers: avoid duplicate proposals
     # n_startup_trials: 10               # Uncomment to customize
@@ -93,25 +94,28 @@ pruner:
     # target_epoch: defaults to run.yaml epochs (set automatically)
 
 # ── Search Space ──
-# Only tune: layers, lr, min_lr
-# Fix: nodes (width), upper_bound, total_steps
+# Tune: lr, eta_min, layers (and nodes)
+# Fix: T_max (= epochs)
 search_space:
   net_config:
+    nodes:
+      type: categorical
+      choices: [32, 64, 128]
     layers:
       type: int
-      min: 3
-      max: 6
+      min: 2
+      max: 5
   optimizer_config:
     lr:
       type: float
-      min: 1.e-3                          # SPlus range: [1e-3, 1e+0]
-      max: 1.e+0                          # NEVER use [1e-5, 1e-2] for SPlus
+      min: 1.e-4                          # AdamW range; template best trials at ~1e-2
+      max: 1.e-1
       log: true
   scheduler_config:
-    min_lr:
+    eta_min:
       type: float
       min: 1.e-7
-      max: 1.e-3
+      max: 1.e-4
       log: true
 ```
 
@@ -127,24 +131,23 @@ device: cuda:0
 # ── Model ──
 net: <module.ClassName>
 net_config:
-  nodes: 64                               # Same as run.yaml
-  layers: <FROM_HPO>                      # Best trial value
+  nodes: <FROM_HPO or same as run.yaml>
+  layers: <FROM_HPO>                      # Selected trial value
 
-# ── Optimizer: SPlus ──
-optimizer: pytorch_optimizer.SPlus
+# ── Optimizer: AdamW ──
+optimizer: torch.optim.AdamW
 optimizer_config:
-  lr: <FROM_HPO>                          # Best trial value (e.g., 3.42e-1)
-  eps: 1.e-10
+  lr: <FROM_HPO>                          # Selected trial value (e.g., 1.1e-2)
+  weight_decay: 1.e-2
 
-# ── Scheduler: ExpHyperbolicLR ──
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+# ── Scheduler: Cosine annealing ──
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 scheduler_config:
-  total_steps: 150                        # Now total_steps == epochs
-  upper_bound: 300
-  min_lr: <FROM_HPO>                      # Best trial value (e.g., 2.15e-5)
+  T_max: 50                               # == epochs
+  eta_min: <FROM_HPO>                     # Selected trial value
 
 # ── Training ──
-epochs: 150                               # Full training (task-dependent: 100-500)
+epochs: 50                                # Full training (task-dependent); keep T_max equal
 batch_size: 256
 seeds: [58, 89, 231, 928, 814]           # Multi-seed for statistical significance
 
@@ -158,7 +161,7 @@ metrics: [mae, r2]
 
 # ── Saved model (optional) ──
 training_config:
-  restore_best_weights: false             # true: model.pt = lowest-val_loss epoch
+  restore_best_weights: false             # true: model.pt = best epoch by `monitor` (default val_loss)
 
 # ── Early Stopping (recommended for long training) ──
 early_stopping_config:
@@ -190,16 +193,15 @@ net_config:
   channels: 32                            # FIXED during HPO
   num_classes: 10                         # FIXED — dataset dependent
 
-optimizer: pytorch_optimizer.SPlus
+optimizer: torch.optim.AdamW
 optimizer_config:
-  lr: 1.e-1
-  eps: 1.e-10
+  lr: 1.e-3
+  weight_decay: 1.e-2
 
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 scheduler_config:
-  total_steps: 150
-  upper_bound: 300
-  min_lr: 1.e-6
+  T_max: 10                               # == epochs
+  eta_min: 1.e-5
 
 epochs: 10
 batch_size: 128                           # Smaller for image data
@@ -261,58 +263,8 @@ search_space:
   optimizer_config:
     lr:
       type: float
-      min: 1.e-3
-      max: 1.e+0
-      log: true
-  scheduler_config:
-    min_lr:
-      type: float
-      min: 1.e-7
-      max: 1.e-3
-      log: true
-```
-
----
-
-## Non-SPlus Alternative: AdamW + CosineAnnealing
-
-For users who prefer standard optimizers:
-
-### run.yaml
-
-```yaml
-optimizer: torch.optim.AdamW
-optimizer_config:
-  lr: 1.e-3
-  weight_decay: 1.e-4
-
-scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
-scheduler_config:
-  T_max: 50                              # Must equal epochs
-  eta_min: 1.e-5
-
-epochs: 50
-```
-
-### opt.yaml search_space
-
-```yaml
-search_space:
-  net_config:
-    layers:
-      type: int
-      min: 3
-      max: 6
-  optimizer_config:
-    lr:
-      type: float
-      min: 1.e-5                          # Standard range for AdamW
-      max: 1.e-2
-      log: true
-    weight_decay:
-      type: float
-      min: 1.e-6
-      max: 1.e-2
+      min: 1.e-4
+      max: 1.e-1
       log: true
   scheduler_config:
     eta_min:
@@ -322,7 +274,53 @@ search_space:
       log: true
 ```
 
-**Note**: With CosineAnnealing, `T_max` MUST equal `epochs`. Adjust both together when switching between HPO and final training.
+---
+
+## Alternative: SPlus + ExpHyperbolicLR
+
+The template default before 2026-11-29. It is still supported (`OptimizerModeCallback` switches SPlus between train and eval mode). On the template's MLP regression task it lost an equal-budget comparison to AdamW + cosine (test MSE 0.0041 / 0.0063 vs 0.0028 / 0.0028 over two replicate studies, with about 30× larger seed spread); use it when the user asks for it or when it wins on their task.
+
+### run.yaml
+
+```yaml
+optimizer: pytorch_optimizer.SPlus
+optimizer_config:
+  lr: 3.e-1                              # HPO tunes this; 0.3 worked for the template MLP
+  eps: 1.e-10
+
+scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+scheduler_config:
+  total_steps: 150                       # Full training scale, NOT synced to HPO epochs
+  upper_bound: 400                       # Must be >= total_steps; fixed, not searched
+  min_lr: 1.e-6                          # HPO tunes this
+
+epochs: 10                               # Short HPO is fine (epoch-insensitive scheduler)
+```
+
+### opt.yaml search_space
+
+```yaml
+search_space:
+  net_config:
+    layers:
+      type: int
+      min: 2
+      max: 5
+  optimizer_config:
+    lr:
+      type: float
+      min: 1.e-3                          # SPlus range: [1e-3, 1e+0] ([1e-2, 1e+0] for MLPs like the template's)
+      max: 1.e+0                          # NEVER use [1e-5, 1e-2] for SPlus
+      log: true
+  scheduler_config:
+    min_lr:
+      type: float
+      min: 1.e-7
+      max: 1.e-3
+      log: true
+```
+
+**Note**: For best.yaml, set `total_steps` to the final `epochs` and keep `upper_bound` unchanged.
 
 ---
 
@@ -347,7 +345,8 @@ search_space:
 | `metrics` | list[str] | No | Validation metrics logged as `val_<name>`: `mse`, `mae`, `r2`, `accuracy`, or `module.Class` (default `[]`; not part of the config hash) |
 | `early_stopping_config` | dict | No | See below |
 | `checkpoint_config` | dict | No | See below |
-| `training_config` | dict | No | Training-loop options; `restore_best_weights: true` saves the lowest-`val_loss` epoch as `model.pt` (default `false`; implied by HPO `objective: best`) |
+| `monitor` | str | No | Early-stopping monitor and default HPO metric: `val_loss` (default) or `val_<name>` of a configured metric; `early_stopping_config.mode` must match its direction (`max` for `val_r2`/`val_accuracy`) |
+| `training_config` | dict | No | Training-loop options; `restore_best_weights: true` saves the best epoch by `monitor` as `model.pt` (default `false`; implied by HPO `objective: best`) |
 
 ### early_stopping_config
 
@@ -366,5 +365,5 @@ search_space:
 | `save_every_n_epochs` | int | 10 | Save checkpoint every N epochs |
 | `keep_last_k` | int | 3 | Keep only last K periodic checkpoints |
 | `save_best` | bool | true | Save best model separately |
-| `monitor` | str | "val_loss" | Metric to monitor for best model |
+| `monitor` | str | "val_loss" | Monitor for `best.pt`: `val_loss` or `val_<name>` of a configured metric |
 | `mode` | str | "min" | "min" or "max" for monitor metric |

@@ -54,7 +54,7 @@ def main():
 
             return run(
                 run_config, dl_train, dl_val, group_name, trial=trial, pruner=pruner,
-                objective=optimize_config.objective,
+                **optimize_config.run_kwargs(),
             )
 
         study = optimize_config.create_study(

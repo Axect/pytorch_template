@@ -31,7 +31,8 @@
 | Can't see training progress without W&B | Rust TUI monitor renders loss curves in real-time from CSV |
 | Manual hyperparameter tuning | Optuna + PFL pruner prunes unpromising trials early |
 | HPO is a black box after it finishes | `hpo-report` shows parameter importance, boundary warnings, per-trial seed spread, and caveats |
-| The best HPO value is optimistic (winner's curse) | `hpo-finalize` re-trains the top trials on fresh seeds, selects on val, reports test ± 95% CI |
+| The best HPO value is optimistic (winner's curse) | `hpo-finalize` re-trains the top trials on fresh seeds (or K-fold CV), selects on val, tests only the selected trial |
+| A seed-fragile config wins the study | `seed_aggregate: mean_std` or `worst` scores trials by their worse seeds; `hpo-finalize` flags unstable candidates |
 | Validation loss reused for selection and reporting | Three-way `(train, val, test)` split; `evaluate --split test` for the final number |
 | Silent overfitting or exploding gradients | Auto-detected by callbacks, logged to W&B/TUI/CSV |
 | "It worked on my machine" | Full provenance: Python / PyTorch / CUDA / GPU / git hash |
@@ -69,41 +70,41 @@ python -m cli evaluate --split test
 ```yaml
 project: MyProject
 device: cuda:0
-logging: tui                                           # 'wandb' or 'tui'
+wandb: false                                          # W&B logging on/off (terminal + CSV always on)
 net: model.MLP                                         # any importlib-resolvable path
-optimizer: pytorch_optimizer.SPlus
-scheduler: pytorch_scheduler.ExpHyperbolicLRScheduler
+optimizer: torch.optim.AdamW                           # template default (SPlus etc. also work)
+scheduler: torch.optim.lr_scheduler.CosineAnnealingLR
 criterion: torch.nn.MSELoss
 data: recipes.regression.data.load_data                # plug in any load_data() here
 metrics: [mae, r2]                                     # extra val metrics, logged as val_mae, val_r2
 seeds: [89, 231, 928, 814, 269]                        # multi-seed reproducibility
-epochs: 150
+epochs: 50
 batch_size: 256
 net_config:
   nodes: 64
   layers: 4
 optimizer_config:
-  lr: 1.e-1
+  lr: 1.e-2
+  weight_decay: 1.e-2
 scheduler_config:
-  total_steps: 150
-  upper_bound: 300
-  min_lr: 1.e-6
+  T_max: 50                                            # = epochs
+  eta_min: 1.e-6
 ```
 
 All module paths are resolved via importlib. Three layers of validation run before a single GPU cycle is consumed:
 
 1. **Structural** — format checks, non-empty seeds, positive epochs/batch_size
 2. **Runtime** — CUDA availability, all import paths resolve
-3. **Semantic** — `upper_bound >= total_steps`, lr positivity, unique seeds
+3. **Semantic** — `T_max == epochs` for cosine, `upper_bound >= total_steps` for hyperbolic schedulers, lr positivity, unique seeds
 
 ### Dual Logging
 
-The `logging` field controls where metrics are displayed:
+The `wandb` field (bool) controls whether runs also go to Weights & Biases; terminal output, `metrics.csv` and `latest_model.pt` are always written:
 
-| `logging:` | Display | W&B | CSV | latest_model.pt |
+| `wandb:` | Display | W&B | CSV | latest_model.pt |
 |---|---|---|---|---|
-| `wandb` | W&B dashboard + periodic console print | Yes | Always | Always |
-| `tui` | Every-epoch terminal output (agent-friendly) | No | Always | Always |
+| `true` | W&B dashboard + every-epoch terminal output | Yes | Always | Always |
+| `false` | Every-epoch terminal output (agent-friendly) | No | Always | Always |
 
 **CSV and latest model are always saved**, regardless of logging mode. This means:
 - Agents can read `metrics.csv` and `latest_model.pt` mid-training
@@ -121,12 +122,12 @@ The training loop emits events; behaviors are independent, priority-ordered call
 | `GradientMonitorCallback` | 12 | Track gradient norms, warn on explosion |
 | `LossPredictionCallback` | 70 | Predict final loss via shifted exponential fit |
 | `OverfitDetectionCallback` | 75 | Detect train/val divergence |
-| `WandbLoggingCallback` | 80 | Log to W&B (when `logging: wandb`) |
-| `TUILoggingCallback` | 80 | Terminal logging (when `logging: tui`) |
+| `WandbLoggingCallback` | 80 | Log to W&B (when `wandb: true`) |
+| `TUILoggingCallback` | 80 | Terminal logging (always active) |
 | `CSVLoggingCallback` | 81 | Write `metrics.csv` every epoch (always active) |
 | `PrunerCallback` | 85 | Report to Optuna pruner |
 | `EarlyStoppingCallback` | 90 | Patience-based stopping |
-| `BestWeightsCallback` | 93 | Keep the lowest-`val_loss` weights in `best_weights.pt` (when `restore_best_weights` or HPO `objective: best`) |
+| `BestWeightsCallback` | 93 | Keep the best-epoch weights by `monitor` in `best_weights.pt` (when `restore_best_weights` or HPO `objective: best`) |
 | `CheckpointCallback` | 95 | Periodic + best-model checkpoints |
 | `LatestModelCallback` | 96 | Save full-state `latest_model.pt` every epoch (always active, enables `--resume`) |
 
@@ -280,7 +281,9 @@ Boundary Warnings:
 
 A boundary warning means the optimizer would benefit from a wider search range; for `log: true` parameters the 5% margin is measured in log space. The top-k table also lists each trial's seed standard deviation, and a **Caveats** list flags importances that could not be computed (with the error, e.g. scikit-learn missing; previously they were silently empty), unstable importances (fewer than 30 completed trials), and a best-vs-runner-up gap under 2 standard errors.
 
-The study's best value is the minimum over many noisy trials on the same seeds and validation split, so it is optimistic. `hpo-finalize` re-trains the top-k completed trials with seeds the study never used (project `<project>_Final`), ranks them by fresh-seed validation loss, and reports each candidate's test loss with a 95% confidence interval and its `optimism` (fresh val mean − HPO value). The report is written to `runs/<project>_Final/finalize_<study>.json`.
+The study's best value is the best over many noisy trials on the same seeds and validation split, so it is optimistic. `hpo-finalize` re-trains the top-k completed trials with seeds the study never used (project `<project>_Final`), scores each on validation with the study's metric and seed aggregation (`--cv-folds K` uses K-fold cross-validation over train+val instead), and selects the best score. Only the selected trial is evaluated on the test split (mean ± 95% CI), so the test split cannot influence the choice. The table also shows each candidate's `optimism` (positive = the HPO value was optimistic) and worst-seed spread, with seed-fragile candidates flagged `UNSTABLE`. The report is written to `runs/<project>_Final/finalize_<study>.json`.
+
+The HPO objective can be any logged metric: set `metric: val_r2` with `direction: maximize` in the optimize config (the run config must list `r2` in `metrics:`), and `seed_aggregate: mean | mean_std | worst` to control how seeds combine into the trial value.
 
 ---
 
@@ -294,7 +297,7 @@ You: "Set up HPO for my FluxNet model, version 0.3"
 Agent: Creates configs/SolarFlux_v0.3/fluxnet_run.yaml
        Creates configs/SolarFlux_v0.3/fluxnet_opt.yaml
        Runs preflight to catch any config issues
-       Launches HPO with SPlus + ExpHyperbolicLR defaults
+       Launches HPO with the template's AdamW + cosine defaults
        Runs hpo-report to analyze results
        Runs hpo-finalize to re-check the top trials on fresh seeds
        Extracts the selected params → fluxnet_best.yaml
@@ -302,7 +305,7 @@ Agent: Creates configs/SolarFlux_v0.3/fluxnet_run.yaml
        Reports the held-out test loss with evaluate
 ```
 
-The skill encodes domain knowledge: correct lr ranges for SPlus (1e-3 to 1e+0), why `total_steps` must not be synced to HPO `epochs` for hyperbolic schedulers, and how to interpret boundary warnings.
+The skill encodes domain knowledge: the template default AdamW + cosine (and why it replaced SPlus + ExpHyperbolicLR on the template task), correct lr ranges for SPlus (1e-3 to 1e+0) if you choose it, why `total_steps` must not be synced to HPO `epochs` for hyperbolic schedulers, and how to interpret boundary warnings.
 
 > See [`skills/pytorch-train/`](skills/pytorch-train/) for details.
 
@@ -393,7 +396,7 @@ See [`recipes/regression/`](recipes/regression/) and [`recipes/classification/`]
 metrics: [mse, mae, r2, my_module.MyMetric]   # built-ins: mse, mae, r2, accuracy
 ```
 
-Each metric is computed once per epoch on the whole validation set and logged as `val_<name>` in `metrics.csv` and W&B. `evaluate` and `analyze` report the same metrics. The registry can also be used directly:
+Each metric is computed once per epoch on the whole validation set and logged as `val_<name>` in `metrics.csv` and W&B. `evaluate` and `analyze` report the same metrics. Any of them can drive training and HPO: `monitor: val_r2` (early stopping, with `mode: max`), `checkpoint_config.monitor`, and the optimize config's `metric` (with `direction: maximize`). Each metric class declares `greater_is_better`; contradicting modes or directions are rejected. The registry can also be used directly:
 
 ```python
 from metrics import MetricRegistry
@@ -430,9 +433,9 @@ pytorch_template/
 
 ```
 runs/{project}/{group}/{seed}/
-├── model.pt                  # Final model state_dict (last epoch; lowest-val_loss epoch with restore_best_weights or objective: best)
+├── model.pt                  # Final model state_dict (last epoch; best epoch by monitor with restore_best_weights or objective: best)
 ├── latest_model.pt           # Full-state checkpoint, refreshed every epoch (always-on; resume entry point)
-├── best_weights.pt           # Lowest-val_loss weights (only with restore_best_weights or objective: best)
+├── best_weights.pt           # Best-epoch weights by monitor (only with restore_best_weights or objective: best)
 ├── metrics.csv               # Real-time CSV log (all metrics)
 ├── env_snapshot.yaml         # Environment metadata
 ├── run_metadata.yaml         # Training metadata
@@ -452,7 +455,7 @@ runs/{project}/{group}/{seed}/
 | `preview <config>` | Show model architecture and param count |
 | `doctor` | Check Python, PyTorch, CUDA, wandb, packages |
 | `hpo-report [--db DB] [--opt-config OPT] [--top-k K] [--json]` | HPO analysis: param importance, boundary warnings, per-trial seed std, caveats |
-| `hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--device DEV] [--json]` | Re-train the top-k HPO trials on fresh seeds; select on val, report test ± 95% CI |
+| `hpo-finalize <config> <opt-config> [--top-k K] [--n-seeds N] [--seeds a,b] [--cv-folds K] [--device DEV] [--json]` | Re-train the top-k HPO trials on fresh seeds or K-fold CV; select on val, test only the selected trial (± 95% CI) |
 | `evaluate [--project P] [--group G] [--split train\|val\|test] [--device DEV] [--json]` | Evaluate every seed of a group on a split (default `test`): loss + metrics, mean ± std, 95% CI |
 | `analyze [--project P] [--group G] [--seed S]` | Validation loss + metrics of one trained seed (config's criterion) |
 | `monitor [PATH] [--interval MS] [--list]` | Launch real-time TUI monitor (or list available runs) |

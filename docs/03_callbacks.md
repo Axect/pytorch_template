@@ -152,7 +152,7 @@ Also prints a compact summary to the console every 10 epochs.
 
 ### 7. `PrunerCallback` — priority 85
 
-**What it does:** After each validation, records `val_loss` with `trial.report(value, step=seed_index * epochs + epoch)`. With a template pruner (`PFLPruner`) it calls `pruner.report(...)` / `pruner.should_prune()`; with a native `optuna.pruners.*` pruner it calls `trial.should_prune()`. Raises `optuna.TrialPruned` when pruning is signalled.
+**What it does:** After each validation, records the study metric (`val_loss` or `val_<name>`, the optimize config's `metric`) with `trial.report(value, step=seed_index * epochs + epoch)`. With a template pruner (`PFLPruner`) it calls `pruner.report(...)` / `pruner.should_prune()`; template pruners minimize, so in a `maximize` study it reports the negated value, and a non-finite `val_loss` (divergence) is reported as `inf`. With a native `optuna.pruners.*` pruner it calls `trial.should_prune()`, which uses the raw value and the study direction. Raises `optuna.TrialPruned` when pruning is signalled.
 
 **When it fires:** `on_val_end`
 
@@ -162,7 +162,7 @@ Also prints a compact summary to the console every 10 epochs.
 
 ### 8. `EarlyStoppingCallback` — priority 90
 
-**What it does:** Tracks the monitored metric (default: `val_loss`) and counts consecutive epochs without meaningful improvement (threshold: `min_delta`). When the counter reaches `patience`, sets `self.should_stop = True`.
+**What it does:** Tracks the run config's `monitor` (`val_loss`, or `val_<name>` of a configured metric such as `val_r2`) and counts consecutive epochs without meaningful improvement (threshold: `min_delta`). When the counter reaches `patience`, sets `self.should_stop = True`. `mode` must match the monitor's direction (`max` for `val_r2` / `val_accuracy`); a mismatch is rejected at config load.
 
 **When it fires:** `on_val_end`
 
@@ -183,7 +183,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 9. `CheckpointCallback` — priority 95
 
-**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `monitor` metric. Maintains a sliding window of the last `keep_last_k` periodic checkpoints (ordered numerically by epoch) to bound disk usage. Every checkpoint write is atomic (temp file + `os.replace`), so a crash mid-save never corrupts an existing file. `monitor` currently only supports `val_loss`; other values are rejected at config load.
+**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `checkpoint_config.monitor` (`val_loss` or `val_<name>`): the callback passes that monitor's value to `CheckpointManager.maybe_save(..., monitor_value=...)` for `best.pt`. Maintains a sliding window of the last `keep_last_k` periodic checkpoints (ordered numerically by epoch) to bound disk usage. Every checkpoint write is atomic (temp file + `os.replace`), so a crash mid-save never corrupts an existing file. An unknown monitor, or a `mode` that contradicts the monitor's direction, is rejected at config load.
 
 **When it fires:** `on_epoch_end`
 
@@ -203,7 +203,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 11. `TUILoggingCallback` — priority 80
 
-**What it does:** Prints a formatted one-line summary to the terminal at every epoch. Shows `train_loss`, `val_loss`, `lr`, and optional diagnostics. Replaces `WandbLoggingCallback` when `logging: tui` is set in the config.
+**What it does:** Prints a formatted one-line summary to the terminal at every epoch. Shows `train_loss`, `val_loss`, `lr`, and optional diagnostics. Always active; `WandbLoggingCallback` is added on top when `wandb: true`.
 
 **When it fires:** `on_train_begin`, `on_epoch_end`, `on_train_end`
 
@@ -223,11 +223,11 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 13. `BestWeightsCallback` — priority 93
 
-**What it does:** Keeps the weights of the lowest-`val_loss` epoch on disk. Whenever a finite `val_loss` improves on the best so far, it atomically writes `{"epoch", "val_loss", "model_state_dict"}` to `best_weights.pt` in the seed's run directory. After training, `run()` loads it and writes `model.pt` from that epoch.
+**What it does:** Keeps the weights of the best epoch by `monitor` on disk: the HPO `metric` in a trial, otherwise the run config's `monitor` (`val_loss` or `val_<name>`, improving in that metric's direction). Whenever the monitored value improves on a finite epoch, it atomically writes `{"epoch", "monitor", "value", "val_loss", "model_state_dict"}` to `best_weights.pt` in the seed's run directory. After training, `run()` loads it and writes `model.pt` from that epoch.
 
 **When it fires:** `on_epoch_end`. Added only when `training_config.restore_best_weights` is true or the HPO objective is `best`.
 
-**Why it matters:** `model.pt` normally holds the last epoch. With `objective: best` the reported value is each seed's lowest validation loss, so without this callback the saved model would not be the model the number belongs to. With `restore_best_weights`, it also gives a usable model after late overfitting without enabling full checkpointing. On `--resume` the file and its best value are reloaded; a fresh (non-resumed) run deletes a stale file from an earlier attempt. The best-epoch restore takes precedence over the divergence fallback to `latest_model.pt`. Its priority (93) is below `LatestModelCallback` (96), so a crash between the two writes re-trains that epoch on resume instead of losing a best-epoch update.
+**Why it matters:** `model.pt` normally holds the last epoch. With `objective: best` the reported value is each seed's best value of the study metric, so without this callback the saved model would not be the model the number belongs to. With `restore_best_weights`, it also gives a usable model after late overfitting without enabling full checkpointing. On `--resume` the file and its best value are reloaded; a fresh (non-resumed) run, or a file written for a different monitor, is discarded and tracking starts over. The best-epoch restore takes precedence over the divergence fallback to `latest_model.pt`. Its priority (93) is below `LatestModelCallback` (96), so a crash between the two writes re-trains that epoch on resume instead of losing a best-epoch update.
 
 ---
 

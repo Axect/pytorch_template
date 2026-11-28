@@ -53,19 +53,22 @@ class OptimizerModeCallback(TrainingCallback):
 
 
 class EarlyStoppingCallback(TrainingCallback):
-    """Early stopping based on monitored metric."""
+    """Early stopping on the run's monitor (``val_loss`` or ``val_<metric>``)."""
     priority = 90
 
-    def __init__(self, patience: int = 10, mode: str = "min", min_delta: float = 0.0001):
+    def __init__(self, patience: int = 10, mode: str = "min", min_delta: float = 0.0001,
+                 monitor: str = "val_loss"):
         self.patience = patience
         self.mode = mode
         self.min_delta = min_delta
+        self.monitor = monitor
         self.counter = 0
         self.best_value: float | None = None
         self.should_stop = False
 
     def on_val_end(self, trainer, epoch, val_loss, metrics, **kwargs):
-        value = val_loss  # Use primary loss
+        from metrics import monitor_value
+        value = monitor_value(self.monitor, val_loss, metrics)
         if self.best_value is None:
             self.best_value = value
             return
@@ -127,32 +130,40 @@ class WandbLoggingCallback(TrainingCallback):
 
 
 class PrunerCallback(TrainingCallback):
-    """Reports validation loss to Optuna and raises TrialPruned if needed.
+    """Reports the study metric to Optuna and raises TrialPruned if needed.
 
-    Every epoch the value is recorded with ``trial.report`` at a global step
-    ``step_offset + epoch`` (``step_offset = seed_index * epochs``), so the
-    intermediate values of all seeds are visible in Optuna's storage and
-    the same step means the same seed/epoch across trials.
+    Every epoch the value of ``monitor`` (``val_loss`` or ``val_<metric>``)
+    is recorded with ``trial.report`` at a global step ``step_offset + epoch``
+    (``step_offset = seed_index * epochs``), so the intermediate values of all
+    seeds are visible in Optuna's storage and the same step means the same
+    seed/epoch across trials.
 
     Pruning decision:
       * template pruners (``pruner.PFLPruner`` or any ``BasePruner``
-        subclass) — ``pruner.report(...)`` + ``pruner.should_prune()``;
+        subclass) — ``pruner.report(...)`` + ``pruner.should_prune()``. They
+        minimize, so a ``maximize`` study reports the negated value; a
+        non-finite ``val_loss`` (divergence) is reported as ``inf``;
       * native Optuna pruners (``optuna.pruners.*``, passed to the study) —
-        ``trial.should_prune()``.
+        ``trial.should_prune()`` on the raw value and the study direction.
     """
     priority = 85
 
-    def __init__(self, pruner, trial, seed, step_offset: int = 0):
+    def __init__(self, pruner, trial, seed, step_offset: int = 0,
+                 monitor: str = "val_loss", maximize: bool = False):
         self.pruner = pruner
         self.trial = trial
         self.seed = seed
         self.step_offset = step_offset
+        self.monitor = monitor
+        self.maximize = maximize
 
     def on_val_end(self, trainer, epoch, val_loss, metrics, **kwargs):
         import optuna
+        from metrics import monitor_value
         if self.trial is None:
             return
-        self.trial.report(float(val_loss), step=self.step_offset + epoch)
+        value = float(monitor_value(self.monitor, val_loss, metrics))
+        self.trial.report(value, step=self.step_offset + epoch)
 
         if self.pruner is None:
             return
@@ -160,11 +171,15 @@ class PrunerCallback(TrainingCallback):
             if self.trial.should_prune():
                 raise optuna.TrialPruned()
             return
+        if not math.isfinite(val_loss):
+            value = math.inf
+        elif self.maximize:
+            value = -value
         self.pruner.report(
             trial_id=self.trial.number,
             seed=self.seed,
             epoch=epoch,
-            value=val_loss,
+            value=value,
         )
         if self.pruner.should_prune():
             raise optuna.TrialPruned()
@@ -328,10 +343,13 @@ class CheckpointCallback(TrainingCallback):
             if isinstance(cb, EarlyStoppingCallback):
                 early_stopping_state = cb.state_dict()
                 break
-        self.checkpoint_manager.maybe_save(
+        from metrics import monitor_value
+        manager = self.checkpoint_manager
+        manager.maybe_save(
             epoch, trainer.model, trainer.optimizer, trainer.scheduler,
             val_loss, metrics, early_stopping_state, self.config_hash,
             scaler=_trainer_scaler(trainer),
+            monitor_value=monitor_value(manager.monitor, val_loss, metrics),
         )
 
 
@@ -501,42 +519,51 @@ class LatestModelCallback(TrainingCallback):
 
 
 class BestWeightsCallback(TrainingCallback):
-    """Keeps the model weights of the lowest-``val_loss`` epoch on disk.
+    """Keeps the model weights of the best epoch (by ``monitor``) on disk.
 
-    Writes ``{"epoch", "val_loss", "model_state_dict"}`` to ``save_path``
-    (atomically) whenever a finite ``val_loss`` improves on the best so far.
-    ``run()`` uses it to write ``model.pt`` from the best epoch when
-    ``training_config.restore_best_weights`` is set or the objective is
-    ``"best"``, so the saved model is the one the reported value belongs to.
-    The file persists across ``--resume``; a fresh (non-resumed) run discards
-    a stale file from an earlier attempt.
+    Writes ``{"epoch", "monitor", "value", "val_loss", "model_state_dict"}``
+    to ``save_path`` (atomically) whenever the monitored value (``val_loss``
+    or ``val_<metric>``, improving in direction ``mode``) beats the best so
+    far on a finite epoch. ``run()`` uses it to write ``model.pt`` from the
+    best epoch when ``training_config.restore_best_weights`` is set or the
+    objective is ``"best"``, so the saved model is the one the reported value
+    belongs to. The file persists across ``--resume``; a fresh run, or a file
+    written for another monitor, starts over.
     """
     # Before LatestModelCallback (96): a crash between the two writes then
     # re-trains that epoch on resume instead of losing a best-epoch update.
     priority = 93
 
-    def __init__(self, save_path: str, resume: bool = False):
+    def __init__(self, save_path: str, resume: bool = False,
+                 monitor: str = "val_loss", mode: str = "min"):
         import os
         import torch
         self.save_path = save_path
-        self.best_value = math.inf
+        self.monitor = monitor
+        self.sign = 1.0 if mode == "min" else -1.0   # compare in "lower is better"
+        self.best_value = math.inf                   # signed
         self.best_epoch: int | None = None
         if os.path.exists(save_path):
-            if resume:
-                state = torch.load(save_path, map_location="cpu", weights_only=False)
-                self.best_value = float(state["val_loss"])
+            state = (torch.load(save_path, map_location="cpu", weights_only=False)
+                     if resume else None)
+            if state is not None and state.get("monitor", "val_loss") == monitor:
+                self.best_value = self.sign * float(state.get("value", state["val_loss"]))
                 self.best_epoch = int(state["epoch"])
             else:
                 os.remove(save_path)
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
-        if not _losses_finite(train_loss, val_loss) or not val_loss < self.best_value:
+        from metrics import monitor_value
+        if not _losses_finite(train_loss, val_loss):
+            return
+        value = float(monitor_value(self.monitor, val_loss, metrics))
+        if not (math.isfinite(value) and self.sign * value < self.best_value):
             return
         from checkpoint import atomic_torch_save
-        self.best_value = float(val_loss)
+        self.best_value = self.sign * value
         self.best_epoch = int(epoch)
         atomic_torch_save(
-            {"epoch": epoch, "val_loss": self.best_value,
-             "model_state_dict": trainer.model.state_dict()},
+            {"epoch": epoch, "monitor": self.monitor, "value": value,
+             "val_loss": float(val_loss), "model_state_dict": trainer.model.state_dict()},
             self.save_path,
         )

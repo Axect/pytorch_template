@@ -198,9 +198,13 @@ class CheckpointManager:
     def maybe_save(self, epoch: int, model, optimizer, scheduler,
                    val_loss: float, metrics: dict,
                    early_stopping_state: Optional[dict] = None,
-                   config_hash: str = "", scaler=None) -> None:
+                   config_hash: str = "", scaler=None,
+                   monitor_value: Optional[float] = None) -> None:
         """Conditionally save best/periodic checkpoints. `latest_model.pt`
-        is handled by `LatestModelCallback`, not here."""
+        is handled by `LatestModelCallback`, not here. ``best.pt`` tracks
+        ``monitor_value`` (the value of ``self.monitor``; ``val_loss`` when
+        not given)."""
+        value = val_loss if monitor_value is None else monitor_value
         # Periodic checkpoint
         if self.save_every_n > 0 and (epoch + 1) % self.save_every_n == 0:
             path = os.path.join(self.run_dir, f"checkpoint_epoch_{epoch}.pt")
@@ -210,8 +214,8 @@ class CheckpointManager:
             self._cleanup_old_checkpoints()
 
         # Best model checkpoint
-        if self.save_best and self._is_better(val_loss):
-            self.best_value = val_loss
+        if self.save_best and self._is_better(value):
+            self.best_value = value
             path = os.path.join(self.run_dir, "best.pt")
             self.save_checkpoint(path, model, optimizer, scheduler,
                                  epoch, val_loss, metrics,
@@ -282,19 +286,21 @@ class SeedManifest:
     def get_complete_count(self) -> int:
         return len(self.completed_seeds)
 
-    def get_mean(self, key: str = "val_loss") -> float:
-        """Mean of ``key`` over completed seeds (0.0 if none completed).
+    def get_values(self, key: str) -> list[float]:
+        """Per-seed values of ``key`` (e.g. ``final_val_loss``,
+        ``best_val_r2``) over completed seeds, from each seed's ``metrics``.
 
-        ``key`` is looked up at the top level (``val_loss``) and then in the
-        seed's ``metrics`` dict (e.g. ``best_val_loss``); seeds recorded by an
-        older template without that metric fall back to ``val_loss``.
+        Seeds recorded by an older template only have ``val_loss`` (final) and
+        ``metrics.best_val_loss``; those keys are mapped. A seed without the
+        key gives NaN, which the objective treats as the worst value.
         """
-        if not self.completed_seeds:
-            return 0.0
         values = []
         for entry in self.completed_seeds.values():
-            if key in entry:
-                values.append(entry[key])
+            metrics = entry.get("metrics", {})
+            if key in metrics:
+                values.append(float(metrics[key]))
+            elif key in ("final_val_loss", "best_val_loss"):
+                values.append(float(entry["val_loss"]))
             else:
-                values.append(entry.get("metrics", {}).get(key, entry["val_loss"]))
-        return sum(values) / len(values)
+                values.append(float("nan"))
+        return values
