@@ -1,7 +1,9 @@
 import os
 import json
 import glob
+import re
 import random
+import tempfile
 import torch
 import numpy as np
 from typing import Any, Optional
@@ -27,6 +29,34 @@ def restore_rng_states(rng: dict) -> None:
     torch.random.set_rng_state(rng["torch_cpu"])
     if "torch_cuda" in rng and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(rng["torch_cuda"])
+
+
+def _atomic_write(path: str, write_fn) -> None:
+    """Write via a temp file in the same directory, then ``os.replace``.
+
+    ``os.replace`` is atomic on POSIX and Windows, so a crash mid-write
+    leaves the previous file intact instead of a truncated one.
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=directory, prefix=f".{os.path.basename(path)}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def atomic_torch_save(obj, path: str) -> None:
+    """``torch.save`` that never leaves a partially written file at ``path``."""
+    _atomic_write(path, lambda f: torch.save(obj, f))
 
 
 def build_checkpoint_dict(model, optimizer, scheduler, epoch: int,
@@ -64,8 +94,7 @@ def save_checkpoint(path: str, model, optimizer, scheduler, epoch: int,
         model, optimizer, scheduler, epoch, val_loss, metrics,
         early_stopping_state, best_value, config_hash,
     )
-    os.makedirs(os.path.dirname(path) if os.path.dirname(path) else ".", exist_ok=True)
-    torch.save(ckpt, path)
+    atomic_torch_save(ckpt, path)
 
 
 def load_checkpoint(path: str, model, optimizer, scheduler,
@@ -173,10 +202,25 @@ class CheckpointManager:
                                  epoch, val_loss, metrics,
                                  early_stopping_state, config_hash)
 
+    @staticmethod
+    def _epoch_of(path: str) -> int:
+        """Extract the epoch number from ``checkpoint_epoch_{N}.pt``.
+
+        Unparseable names sort first (treated as oldest) so they are
+        cleaned up before any well-formed checkpoint.
+        """
+        match = re.search(r"checkpoint_epoch_(\d+)\.pt$", os.path.basename(path))
+        return int(match.group(1)) if match else -1
+
     def _cleanup_old_checkpoints(self) -> None:
-        """Remove old periodic checkpoints, keeping only the last k."""
+        """Remove old periodic checkpoints, keeping only the last k.
+
+        Sorted numerically by epoch — a plain lexicographic sort would put
+        ``checkpoint_epoch_9.pt`` after ``checkpoint_epoch_19.pt`` and delete
+        the wrong files once epoch numbers cross a digit boundary.
+        """
         pattern = os.path.join(self.run_dir, "checkpoint_epoch_*.pt")
-        checkpoints = sorted(glob.glob(pattern))
+        checkpoints = sorted(glob.glob(pattern), key=self._epoch_of)
         while len(checkpoints) > self.keep_last_k:
             os.remove(checkpoints.pop(0))
 
@@ -202,8 +246,8 @@ class SeedManifest:
                 self.completed_seeds = data.get("completed_seeds", {})
 
     def save(self) -> None:
-        with open(self.path, "w") as f:
-            json.dump({"completed_seeds": self.completed_seeds}, f, indent=2)
+        payload = json.dumps({"completed_seeds": self.completed_seeds}, indent=2)
+        _atomic_write(self.path, lambda f: f.write(payload.encode("utf-8")))
 
     def mark_complete(self, seed: int, val_loss: float,
                       wandb_run_id: str = "", metrics: dict | None = None) -> None:

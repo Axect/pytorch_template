@@ -47,6 +47,18 @@ class BasePruner:
                 self._current_trial = None
             del self._trials[trial_id]
 
+    def discard_trial(self, trial_id: int) -> None:
+        """Drop a trial that was pruned or failed without recording it.
+
+        Unlike :meth:`complete_trial`, this never feeds the trial into the
+        pruner's statistics, so an early-terminated trial (whose last loss
+        is an early-epoch value) cannot distort later pruning decisions.
+        """
+        if trial_id in self._trials:
+            if self._current_trial and self._current_trial.trial_id == trial_id:
+                self._current_trial = None
+            del self._trials[trial_id]
+
     def report(self, trial_id: int, seed: int, epoch: int, value: float) -> None:
         """Report an intermediate value for a given trial.
 
@@ -105,7 +117,8 @@ class PFLPruner(BasePruner):
         self.completed_trials = 0
 
     def complete_trial(self, trial_id: int) -> None:
-        """Mark a trial as finished and check for inclusion in top-k."""
+        """Mark a trial as finished (all seeds ran to the end) and check for
+        inclusion in top-k. Pruned/failed trials must use ``discard_trial``."""
         if trial_id in self._trials:
             self.completed_trials += 1
             self._check_and_insert(self._trials[trial_id])
@@ -114,6 +127,9 @@ class PFLPruner(BasePruner):
     def _check_and_insert(self, trial: Trial) -> None:
         """Check if a trial should be inserted into top k and insert if needed."""
         train_loss, pfl = self._compute_trial_metrics(trial)
+        # A non-finite pair would make worst_pred = inf and disable pruning.
+        if not (np.isfinite(train_loss) and np.isfinite(pfl)):
+            return
         if self._should_insert_pair(train_loss):
             self._insert_pair(train_loss, pfl)
 

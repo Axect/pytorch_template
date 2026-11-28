@@ -225,7 +225,7 @@ scheduler_config:
 
 | 콜백 | 우선순위 | 목적 |
 |------|---------|------|
-| `NaNDetectionCallback` | 5 | NaN 손실 감지 및 중단 신호 |
+| `NaNDetectionCallback` | 5 | NaN/Inf 손실 감지 및 중단 신호 |
 | `OptimizerModeCallback` | 10 | SPlus/ScheduleFree 학습/평가 모드 전환 |
 | `GradientMonitorCallback` | 12 | 그래디언트 폭발 감지, grad norm을 W&B에 로깅 |
 | `LossPredictionCallback` | 70 | PFL 프루너를 위한 최종 손실 예측 |

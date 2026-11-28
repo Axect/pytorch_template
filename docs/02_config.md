@@ -71,9 +71,9 @@ All fields are required unless a default is shown.
 | `monitor` | `str` | `"val_loss"` | Metric to track for best-model selection |
 | `logging` | `str` | `"wandb"` | `"wandb"` for W&B logging, `"tui"` for agent-friendly terminal logging |
 
-**`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`).
+**`EarlyStoppingConfig` sub-fields:** `enabled` (bool, default `False`), `patience` (int, default `10`), `mode` (`"min"`/`"max"`, default `"min"`), `min_delta` (float, default `0.0001`; relative to `|best|`).
 
-**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`), `mode` (`"min"`/`"max"`, default `"min"`).
+**`CheckpointConfig` sub-fields:** `enabled` (bool, default `False`), `save_every_n_epochs` (int, default `10`), `keep_last_k` (int, default `3`), `save_best` (bool, default `True`), `monitor` (str, default `"val_loss"`; only `val_loss` is supported, other values raise `ValueError`), `mode` (`"min"`/`"max"`, default `"min"`).
 
 ### Frozen configs and `with_overrides()`
 
@@ -176,9 +176,9 @@ search_space:
 
 **`search_space` structure:** Top-level keys (`net_config`, `optimizer_config`, `scheduler_config`) map to the corresponding `RunConfig` dict fields. Each parameter entry has a `type` (`int`, `float`, or `categorical`) plus range bounds or `choices`. Float parameters support `log: true` for log-uniform sampling, which is strongly recommended for learning rates and regularization coefficients.
 
-**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space.
+**Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so re-running a study with the same seed reproduces the sampled sequence. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
 
-**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds.
+**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish feed the pruner's top-k statistics (`complete_trial`); pruned or failed trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
 
 ---
 

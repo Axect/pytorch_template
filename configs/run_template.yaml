@@ -24,7 +24,7 @@ early_stopping_config:
   enabled: false
   patience: 10
   mode: min # 'min' or 'max'
-  min_delta: 0.0001 # Percent
+  min_delta: 0.0001 # Relative to |best| (0.0001 = 0.01%)
 checkpoint_config:
   enabled: false
   save_every_n_epochs: 10

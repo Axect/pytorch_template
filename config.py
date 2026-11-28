@@ -3,6 +3,7 @@ import copy
 import optuna
 import yaml
 import importlib
+import inspect
 
 
 # ── Duplicate-key-detecting YAML loader ──────────────────────────────────────
@@ -27,6 +28,9 @@ _DuplicateKeyLoader.add_constructor(
 
 
 # ── Dataclasses ──────────────────────────────────────────────────────────────
+
+# Metrics the training loop actually reports (see util.run / callbacks).
+SUPPORTED_MONITORS = ("val_loss",)
 
 @dataclass
 class EarlyStoppingConfig:
@@ -120,6 +124,21 @@ class RunConfig:
                     f"early_stopping mode must be 'min' or 'max', got "
                     f"'{self.early_stopping_config.mode}'"
                 )
+
+        # Only val_loss is produced by the training loop as a monitorable
+        # metric. Reject other values instead of silently ignoring them.
+        for label, value in [("monitor", self.monitor),
+                             ("checkpoint_config.monitor", self.checkpoint_config.monitor)]:
+            if value not in SUPPORTED_MONITORS:
+                raise ValueError(
+                    f"{label} must be one of {SUPPORTED_MONITORS}, got '{value}' "
+                    "(other metrics are not wired into the training loop yet)"
+                )
+        if self.checkpoint_config.mode not in ("min", "max"):
+            raise ValueError(
+                f"checkpoint_config mode must be 'min' or 'max', got "
+                f"'{self.checkpoint_config.mode}'"
+            )
 
         # ── Freeze the config ──
         object.__setattr__(self, '_frozen', True)
@@ -320,6 +339,17 @@ class OptimizeConfig:
     pruner: dict = field(default_factory=dict)
     search_space: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        if self.metric not in SUPPORTED_MONITORS:
+            raise ValueError(
+                f"metric must be one of {SUPPORTED_MONITORS}, got '{self.metric}' "
+                "(run() returns the seed-averaged val_loss)"
+            )
+        if self.direction not in ("minimize", "maximize"):
+            raise ValueError(
+                f"direction must be 'minimize' or 'maximize', got '{self.direction}'"
+            )
+
     @classmethod
     def from_yaml(cls, path):
         with open(path, "r") as file:
@@ -334,9 +364,18 @@ class OptimizeConfig:
         module_name, class_name = self.sampler["name"].rsplit(".", 1)
         module = importlib.import_module(module_name)
         sampler_class = getattr(module, class_name)
-        sampler_kwargs = self.sampler.get("kwargs", {})
+        # Copy so we never mutate the loaded config dict.
+        sampler_kwargs = dict(self.sampler.get("kwargs") or {})
         if class_name == "GridSampler":
             sampler_kwargs["search_space"] = self.grid_search_space()
+        # Forward the top-level `seed` for reproducible HPO unless the
+        # sampler kwargs set one explicitly.
+        try:
+            accepts_seed = "seed" in inspect.signature(sampler_class).parameters
+        except (TypeError, ValueError):
+            accepts_seed = False
+        if accepts_seed:
+            sampler_kwargs.setdefault("seed", self.seed)
         return sampler_class(**sampler_kwargs)
 
     def create_pruner(self):

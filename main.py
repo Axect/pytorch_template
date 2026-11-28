@@ -68,6 +68,9 @@ def main():
                 trial, base_config, optimize_config, dl_train, dl_val
             ),
             n_trials=optimize_config.trials,
+            # Config-dependent runtime failures (OOM, shape errors) become FAIL
+            # trials; other exceptions (bugs) propagate and stop the study.
+            catch=(RuntimeError,),
         )
 
         print("Best trial:")

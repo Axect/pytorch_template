@@ -70,10 +70,14 @@ class EarlyStoppingCallback(TrainingCallback):
             self.best_value = value
             return
 
+        # Relative threshold scaled by |best| so it is correct for negative
+        # losses/metrics too (e.g. NLL). Strict comparison: an exact tie is
+        # not an improvement, so a flat plateau still exhausts patience.
+        margin = self.min_delta * abs(self.best_value)
         if self.mode == "min":
-            improved = value <= self.best_value * (1 - self.min_delta)
+            improved = value < self.best_value - margin
         else:
-            improved = value >= self.best_value * (1 + self.min_delta)
+            improved = value > self.best_value + margin
 
         if improved:
             self.best_value = value
@@ -161,17 +165,24 @@ class LossPredictionCallback(TrainingCallback):
             trainer._loss_prediction = None
 
 
+def _losses_finite(train_loss: float, val_loss: float) -> bool:
+    return math.isfinite(train_loss) and math.isfinite(val_loss)
+
+
 class NaNDetectionCallback(TrainingCallback):
-    """Detects NaN losses and signals training to stop."""
+    """Detects non-finite (NaN or Inf) losses and signals training to stop."""
     priority = 5  # Run very early
 
     def __init__(self):
         self.nan_detected = False
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
-        if math.isnan(train_loss) or math.isnan(val_loss):
+        if not _losses_finite(train_loss, val_loss):
             from tqdm import tqdm
-            tqdm.write("Early stopping due to NaN loss")
+            tqdm.write(
+                f"Early stopping due to non-finite loss "
+                f"(train={train_loss}, val={val_loss})"
+            )
             self.nan_detected = True
 
 
@@ -266,6 +277,8 @@ class CheckpointCallback(TrainingCallback):
         self.config_hash = config_hash
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
+        if not _losses_finite(train_loss, val_loss):
+            return  # never checkpoint a diverged state
         early_stopping_state = None
         for cb in trainer.callbacks.callbacks:
             if isinstance(cb, EarlyStoppingCallback):
@@ -285,10 +298,38 @@ class CSVLoggingCallback(TrainingCallback):
     """
     priority = 81
 
-    def __init__(self, csv_path: str):
+    def __init__(self, csv_path: str, resume_from_epoch: int | None = None):
+        """
+        Args:
+            csv_path: Destination CSV file.
+            resume_from_epoch: When resuming, the first epoch that will be
+                (re)trained. Existing rows with ``epoch < resume_from_epoch``
+                are kept; rows at or after it are dropped because those
+                epochs will be re-run. ``None`` (fresh run) overwrites any
+                existing file on the first write.
+        """
         self.csv_path = csv_path
         self._fieldnames: list[str] = []
         self._rows: list[dict] = []
+        if resume_from_epoch is not None:
+            self._load_existing(resume_from_epoch)
+
+    def _load_existing(self, resume_from_epoch: int) -> None:
+        import os
+        if not os.path.exists(self.csv_path):
+            return
+        with open(self.csv_path, "r", newline="") as f:
+            reader = csv.DictReader(f)
+            self._fieldnames = list(reader.fieldnames or [])
+            for row in reader:
+                try:
+                    if int(row["epoch"]) < resume_from_epoch:
+                        self._rows.append(row)
+                except (KeyError, TypeError, ValueError):
+                    continue
+        # Rewrite immediately so the file never holds rows for epochs that
+        # are about to be re-trained (even if the next epoch crashes).
+        self._flush_all()
 
     def _collect_metrics(self, trainer, epoch, train_loss, val_loss, metrics):
         row = {
@@ -374,7 +415,8 @@ class LatestModelCallback(TrainingCallback):
 
     Captures model + optimizer + scheduler + RNG + early-stopping state so
     training can be resumed from this file. Always active regardless of
-    ``checkpoint_config``.
+    ``checkpoint_config``. Epochs with a non-finite loss are skipped, so the
+    file always holds the last finite state.
     """
     priority = 96
 
@@ -386,6 +428,11 @@ class LatestModelCallback(TrainingCallback):
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
         from checkpoint import save_checkpoint
+
+        if not _losses_finite(train_loss, val_loss):
+            # Keep the last finite state on disk so --resume and model.pt
+            # never pick up NaN/Inf weights.
+            return
 
         early_stopping_state = None
         for cb in trainer.callbacks.callbacks:

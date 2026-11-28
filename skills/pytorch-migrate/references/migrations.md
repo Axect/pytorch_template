@@ -433,7 +433,7 @@ For each existing YAML config file:
 
 ---
 
-## M10: Resume from latest_model.pt (v10 → current)
+## M10: Resume from latest_model.pt (v10 → v11)
 
 **Detect:**
 - `grep -c "def find_resume_checkpoint" "$TEMPLATE_DIR/checkpoint.py"` returns non-zero in the latest template, but zero in the user's project, OR
@@ -514,6 +514,90 @@ After migration:
 - `checkpoint_config.enabled` continues to gate `best.pt` and periodic `checkpoint_epoch_*.pt` snapshots; the redundant `latest.pt` (formerly written by `CheckpointManager`) is gone
 - `python -m cli train <config> --resume` (or `python main.py --run_config <config> --resume`) resumes each non-completed seed from its `latest_model.pt`; a config-hash mismatch raises `ValueError` to prevent silently resuming with a changed config
 - HPO mode ignores `--resume` (per-trial group names embed `[trial.number]`, so per-trial resume isn't meaningful — the seed-level skip via `SeedManifest` already handles trial-level resumption when re-running a study)
+
+---
+
+## M11: Training Correctness Fixes (v11 → current)
+
+**Detect:** Any of these returns zero in the user's project but non-zero in `$TEMPLATE_DIR`:
+- `grep -c "def discard_trial" pruner.py`
+- `grep -c "def atomic_torch_save" checkpoint.py`
+- `grep -c "SUPPORTED_MONITORS" config.py`
+- `grep -c "resume_from_epoch" callbacks.py`
+
+This migration contains bug fixes only. No new features or config fields are added. Several fixes change observable behavior; see the summary at the end.
+
+### checkpoint.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/checkpoint.py`:
+- Module-level helpers `_atomic_write(path, write_fn)` and `atomic_torch_save(obj, path)` (temp file in the same directory, then `os.replace`). Add `import re` and `import tempfile`.
+- `save_checkpoint` now calls `atomic_torch_save` instead of `torch.save`.
+- `SeedManifest.save` now writes through `_atomic_write`.
+- `CheckpointManager._epoch_of(path)` staticmethod; `_cleanup_old_checkpoints` sorts with `key=self._epoch_of` (numeric) instead of a plain `sorted()`.
+
+### callbacks.py
+
+**Action:** Modify existing file
+
+Copy from `$TEMPLATE_DIR/callbacks.py`:
+- Module-level helper `_losses_finite(train_loss, val_loss)`.
+- `NaNDetectionCallback.on_epoch_end` now uses `_losses_finite`, so it detects Inf as well as NaN.
+- `CheckpointCallback.on_epoch_end` and `LatestModelCallback.on_epoch_end` return early when losses are non-finite.
+- `EarlyStoppingCallback.on_val_end`: improvement is `value < best - min_delta*|best|` (min) / `value > best + min_delta*|best|` (max), a strict comparison.
+- `CSVLoggingCallback.__init__(csv_path, resume_from_epoch=None)` plus the new `_load_existing(resume_from_epoch)` method.
+
+### pruner.py
+
+**Action:** Modify existing file
+
+- Add `BasePruner.discard_trial(trial_id)` (removes the trial without recording it).
+- `PFLPruner._check_and_insert` skips non-finite `(loss, pfl)` pairs.
+- If the user has a custom `BasePruner` subclass that overrides `complete_trial`, it keeps working. Pruned/failed trials simply stop reaching `complete_trial`.
+
+### util.py
+
+**Action:** Modify existing file. Do NOT overwrite the user's `load_data()`.
+
+- `Trainer.train_epoch`: compute `loss_val = loss.item()` once; if `not math.isfinite(loss_val)`, log and `return loss_val` **before** `zero_grad/backward/step`. Pass `loss=loss_val` to `on_train_step_end`.
+- `run()`:
+  - add `trial_finished = False` before the `try:` and set it to `True` after the seed loop;
+  - in `finally:` call `pruner.complete_trial(...)` only when `trial_finished`, otherwise `pruner.discard_trial(...)` (each guarded by `hasattr`);
+  - the generic `except Exception` branch now re-raises the original exception (after `wandb.finish(exit_code=1)`) instead of `raise optuna.TrialPruned()`;
+  - pass `resume_from_epoch=start_epoch if resumed_ckpt is not None else None` to `CSVLoggingCallback`;
+  - the `model.pt` save block: if `val_loss` is non-finite and `latest_model.pt` exists, load its `model_state_dict` first; save with `atomic_torch_save`;
+  - add `atomic_torch_save` to the `from checkpoint import (...)` line.
+
+### config.py
+
+**Action:** Modify existing file
+
+- Module-level `SUPPORTED_MONITORS = ("val_loss",)`.
+- `RunConfig.__post_init__`: reject `monitor` / `checkpoint_config.monitor` values not in `SUPPORTED_MONITORS`, and `checkpoint_config.mode` not in `("min", "max")`.
+- New `OptimizeConfig.__post_init__`: validate `metric` (in `SUPPORTED_MONITORS`) and `direction` (`minimize`/`maximize`).
+- `OptimizeConfig._create_sampler`: copy the kwargs dict (no mutation of `self.sampler`), and `setdefault("seed", self.seed)` when the sampler signature accepts `seed` (`inspect.signature`). Add `import inspect`.
+
+### cli.py / main.py
+
+**Action:** Modify existing files
+
+- Add `catch=(RuntimeError,)` to `study.optimize(...)` in the HPO branch.
+
+### Tests
+
+Copy from `$TEMPLATE_DIR/tests/`: the new `tests/test_pruner.py`, plus the new test functions in `test_callbacks.py` (CSV resume, early-stopping sign/plateau, Inf detection, non-finite latest skip), `test_checkpoint.py` (numeric cleanup order, atomic save), `test_config.py` (monitor/metric validation, sampler seed), and `test_trainer.py` (error propagation, divergence keeps last finite weights).
+
+### Behavior summary (what users will notice)
+
+- Periodic checkpoint cleanup keeps the newest `keep_last_k` epochs even past epoch 9/99.
+- `--resume` keeps the existing `metrics.csv` history (rows for re-run epochs are dropped).
+- PFL pruning thresholds are no longer loosened by pruned trials; `n_startup_trials` now counts only completed trials.
+- Early stopping is correct for negative losses, and a flat plateau with `min_delta=0` now stops (previously it never did).
+- Training errors surface with their real type/traceback; in HPO they show up as `FAIL` trials (RuntimeError) or stop the study (other errors) instead of being reported as `PRUNED`.
+- Inf losses stop training like NaN; a diverging batch no longer updates the weights; `latest_model.pt`, `best.pt` and `model.pt` never contain non-finite-epoch weights.
+- HPO with the same `seed` is reproducible. Configs with `metric`/`monitor` other than `val_loss` now fail at load time instead of being silently ignored.
+- Checkpoint / `model.pt` / `seed_manifest.json` writes are atomic.
 
 ---
 

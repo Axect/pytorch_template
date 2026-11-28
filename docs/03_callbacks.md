@@ -64,11 +64,11 @@ Trainer.val_epoch()
 
 ### 1. `NaNDetectionCallback` — priority 5
 
-**What it does:** After each epoch, checks whether `train_loss` or `val_loss` is `NaN`. If so, sets `self.nan_detected = True`.
+**What it does:** After each epoch, checks whether `train_loss` or `val_loss` is non-finite (`NaN` or `Inf`). If so, sets `self.nan_detected = True`. Independently, `Trainer.train_epoch` checks every batch loss and ends the epoch *before* `backward()`/`step()` when it is non-finite, so a NaN gradient never reaches the weights. `LatestModelCallback` and `CheckpointCallback` skip non-finite epochs, and `run()` writes `model.pt` from the last finite epoch in `latest_model.pt`.
 
 **When it fires:** `on_epoch_end`
 
-**Why it matters:** NaN losses are silent killers. Without detection, training simply continues, logging `nan` to W&B, and you only discover the failure when you look at the results. With this callback, training halts immediately and the run returns `val_loss = inf`, which Optuna will correctly treat as a failed trial.
+**Why it matters:** NaN losses are silent killers. Without detection, training simply continues, logging `nan` to W&B, and you only discover the failure when you look at the results. With this callback, training halts immediately and the run returns `val_loss = inf`, which Optuna will correctly treat as a failed trial. In HPO mode the `PrunerCallback` usually prunes the trial first, because a non-finite reported value always triggers pruning.
 
 **Hook used:** After `nan_detected` is set, `Trainer.train()` checks all callbacks and breaks the epoch loop if any `NaNDetectionCallback` has `nan_detected = True`.
 
@@ -164,7 +164,7 @@ Also prints a compact summary to the console every 10 epochs.
 
 **When it fires:** `on_val_end`
 
-**Why it matters:** Prevents wasted compute when a model has clearly converged. The `min_delta` threshold avoids stopping on noise — an improvement of `0.001%` does not reset the counter if `min_delta = 0.0001` (which is 0.01%).
+**Why it matters:** Prevents wasted compute when a model has clearly converged. The `min_delta` threshold is relative to `|best|`: in `min` mode a value counts as an improvement only if `value < best - min_delta * |best|` (strictly). An improvement of `0.001%` therefore does not reset the counter when `min_delta = 0.0001` (0.01%). Using `|best|` keeps this correct for negative losses such as NLL, and an exact tie is never an improvement, so a flat plateau still runs out of patience.
 
 **Configuration** (via `early_stopping_config` in `RunConfig`):
 ```yaml
@@ -181,7 +181,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 ### 9. `CheckpointCallback` — priority 95
 
-**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `monitor` metric. Maintains a sliding window of the last `keep_last_k` periodic checkpoints to bound disk usage.
+**What it does:** Delegates to a `CheckpointManager` to save the model, optimizer, scheduler, and early stopping state. Saves periodically (every `save_every_n_epochs`) and keeps the best-performing checkpoint by `monitor` metric. Maintains a sliding window of the last `keep_last_k` periodic checkpoints (ordered numerically by epoch) to bound disk usage. Every checkpoint write is atomic (temp file + `os.replace`), so a crash mid-save never corrupts an existing file. `monitor` currently only supports `val_loss`; other values are rejected at config load.
 
 **When it fires:** `on_epoch_end`
 

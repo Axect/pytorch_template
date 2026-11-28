@@ -176,3 +176,69 @@ def test_default_run_config():
     assert config.epochs > 0
     assert config.batch_size > 0
     assert len(config.seeds) > 0
+
+
+# ---------------------------------------------------------------------------
+# Previously-ignored fields: monitor / metric / seed
+# ---------------------------------------------------------------------------
+
+from config import OptimizeConfig
+
+
+def _opt_config(**kw):
+    base = dict(study_name="s", trials=1, seed=123, metric="val_loss",
+                direction="minimize",
+                sampler={"name": "optuna.samplers.TPESampler"})
+    base.update(kw)
+    return OptimizeConfig(**base)
+
+
+@pytest.mark.parametrize("override", [
+    {"monitor": "val_acc"},
+    {"checkpoint_config": {"monitor": "val_acc"}},
+    {"checkpoint_config": {"mode": "minimum"}},
+])
+def test_unsupported_monitor_rejected(sample_config, override):
+    with pytest.raises(ValueError):
+        sample_config.with_overrides(**override)
+
+
+def test_unsupported_metric_rejected():
+    with pytest.raises(ValueError):
+        _opt_config(metric="val_acc")
+    with pytest.raises(ValueError):
+        _opt_config(direction="min")
+
+
+def test_optimize_seed_forwarded_to_sampler():
+    """Same OptimizeConfig.seed -> identical sampled sequence."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def sample(cfg):
+        study = optuna.create_study(sampler=cfg._create_sampler())
+        return [study.ask().suggest_float("x", 0, 1) for _ in range(5)]
+
+    assert sample(_opt_config()) == sample(_opt_config())
+    assert sample(_opt_config()) != sample(_opt_config(seed=7))
+
+
+def test_explicit_sampler_seed_wins_and_config_not_mutated():
+    cfg = _opt_config(sampler={"name": "optuna.samplers.TPESampler",
+                               "kwargs": {"seed": 5}})
+    import optuna
+
+    def sample(c):
+        study = optuna.create_study(sampler=c._create_sampler())
+        return [study.ask().suggest_float("x", 0, 1) for _ in range(5)]
+
+    # sampler.kwargs.seed=5 overrides top-level seed=123
+    assert sample(cfg) == sample(_opt_config(seed=5))
+    assert cfg.sampler["kwargs"] == {"seed": 5}
+    grid = _opt_config(
+        sampler={"name": "optuna.samplers.GridSampler", "kwargs": {}},
+        search_space={"net_config": {"nodes": {"type": "categorical",
+                                               "choices": [1, 2]}}},
+    )
+    grid._create_sampler()
+    assert grid.sampler["kwargs"] == {}  # search_space/seed not written back

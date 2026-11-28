@@ -111,7 +111,7 @@ The training loop emits events; behaviors are independent, priority-ordered call
 
 | Callback | Priority | Purpose |
 |----------|----------|---------|
-| `NaNDetectionCallback` | 5 | Detect NaN loss, signal stop |
+| `NaNDetectionCallback` | 5 | Detect NaN/Inf loss, signal stop |
 | `OptimizerModeCallback` | 10 | SPlus / ScheduleFree train/eval toggle |
 | `GradientMonitorCallback` | 12 | Track gradient norms, warn on explosion |
 | `LossPredictionCallback` | 70 | Predict final loss via shifted exponential fit |

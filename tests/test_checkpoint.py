@@ -200,3 +200,46 @@ def test_seed_manifest_persistence(tmp_path):
     assert manifest2.is_complete(123)
     assert manifest2.get_complete_count() == 2
     assert manifest2.get_total_loss() == pytest.approx(0.08)
+
+
+def test_checkpoint_cleanup_numeric_order(tmp_path):
+    """Cleanup sorts by epoch number, not lexicographically (9 < 19)."""
+    model, optimizer, scheduler = _make_model_optimizer_scheduler()
+    manager = CheckpointManager(
+        run_dir=str(tmp_path), save_every_n=10, keep_last_k=3,
+    )
+    for epoch in range(40):
+        manager.maybe_save(epoch, model, optimizer, scheduler,
+                           val_loss=0.5, metrics={})
+    remaining = sorted(
+        f for f in os.listdir(str(tmp_path)) if f.startswith("checkpoint_epoch_")
+    )
+    assert remaining == [
+        "checkpoint_epoch_19.pt", "checkpoint_epoch_29.pt", "checkpoint_epoch_39.pt",
+    ]
+
+
+def test_save_checkpoint_is_atomic(tmp_path, monkeypatch):
+    """A crash during torch.save leaves the previous checkpoint intact."""
+    import checkpoint
+    model, optimizer, scheduler = _make_model_optimizer_scheduler()
+    path = str(tmp_path / "latest_model.pt")
+    save_checkpoint(path, model, optimizer, scheduler, epoch=0,
+                    val_loss=0.5, metrics={})
+
+    real_save = torch.save
+
+    def crashing_save(obj, f, *a, **kw):
+        real_save(obj, f, *a, **kw)
+        f.truncate(10)  # simulate a half-written file ...
+        raise KeyboardInterrupt  # ... and the process being killed
+
+    monkeypatch.setattr(checkpoint.torch, "save", crashing_save)
+    with pytest.raises(KeyboardInterrupt):
+        save_checkpoint(path, model, optimizer, scheduler, epoch=1,
+                        val_loss=0.4, metrics={})
+    monkeypatch.undo()
+
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    assert ckpt["epoch"] == 0
+    assert [p for p in os.listdir(tmp_path) if p.endswith(".tmp")] == []

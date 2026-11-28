@@ -16,6 +16,7 @@ from callbacks import (
 )
 from checkpoint import (
     CheckpointManager, SeedManifest, find_resume_checkpoint, load_checkpoint,
+    atomic_torch_save,
 )
 from provenance import save_provenance, compute_config_hash
 
@@ -173,12 +174,21 @@ class Trainer:
             y = y.to(self.device)
             y_pred = self.step(x)
             loss = self.criterion(y_pred, y)
-            train_loss += loss.item() * x.shape[0]
+            loss_val = loss.item()
+            if not math.isfinite(loss_val):
+                # Stop before backward/step so a NaN/Inf gradient never
+                # corrupts the weights; NaNDetectionCallback ends training.
+                tqdm.write(
+                    f"Non-finite training loss ({loss_val}) at batch {batch_idx}; "
+                    "skipping update and ending epoch"
+                )
+                return loss_val
+            train_loss += loss_val * x.shape[0]
             total_size += x.shape[0]
             self.optimizer.zero_grad()
             loss.backward()
             self.optimizer.step()
-            self.callbacks.fire("on_train_step_end", trainer=self, batch_idx=batch_idx, loss=loss.item())
+            self.callbacks.fire("on_train_step_end", trainer=self, batch_idx=batch_idx, loss=loss_val)
         train_loss /= total_size
         return train_loss
 
@@ -268,6 +278,7 @@ def run(
     # Create criterion from config
     criterion = run_config.create_criterion()
     use_wandb = run_config.wandb
+    trial_finished = False  # True only if every seed ran to completion
 
     try:
         for seed in seeds:
@@ -331,7 +342,10 @@ def run(
             if use_wandb:
                 callbacks_list.append(WandbLoggingCallback())
             # Always-on callbacks: CSV logging + latest full-state checkpoint
-            callbacks_list.append(CSVLoggingCallback(f"{run_path}/metrics.csv"))
+            callbacks_list.append(CSVLoggingCallback(
+                f"{run_path}/metrics.csv",
+                resume_from_epoch=start_epoch if resumed_ckpt is not None else None,
+            ))
 
             early_stopping_cb = None
             if run_config.early_stopping_config and run_config.early_stopping_config.enabled:
@@ -397,8 +411,25 @@ def run(
             ):
                 val_loss = float(resumed_ckpt["val_loss"])
 
-            # Save model & configs
-            torch.save(model.state_dict(), f"{run_path}/model.pt")
+            # Save model & configs. If training diverged (non-finite loss),
+            # the in-memory weights may be corrupt: save the last finite
+            # epoch from latest_model.pt instead (it skips non-finite epochs).
+            diverged = math.isinf(val_loss) or math.isnan(val_loss)
+            latest_path = f"{run_path}/latest_model.pt"
+            if diverged and os.path.exists(latest_path):
+                good = torch.load(latest_path, map_location=device, weights_only=False)
+                model.load_state_dict(good["model_state_dict"])
+                tqdm.write(
+                    f"Seed {seed} diverged; model.pt holds the last finite "
+                    f"epoch ({good['epoch']})"
+                )
+            if not diverged or os.path.exists(latest_path):
+                atomic_torch_save(model.state_dict(), f"{run_path}/model.pt")
+            else:
+                tqdm.write(
+                    f"Seed {seed} diverged before any finite epoch; "
+                    "model.pt not written"
+                )
 
             # Save provenance
             save_provenance(run_path, run_config, model, device, start_time, end_time)
@@ -413,23 +444,30 @@ def run(
             if math.isinf(val_loss):
                 break
 
+        trial_finished = True
+
     except optuna.TrialPruned:
         if use_wandb:
             wandb.finish()
         raise
     except Exception as e:
-        tqdm.write(f"Runtime error during training: {e}")
+        # Re-raise the original error so the real traceback is visible.
+        # In HPO mode, study.optimize(catch=(RuntimeError,)) records
+        # config-dependent failures (e.g. CUDA OOM) as FAIL trials and
+        # continues; programming errors still stop the study.
+        tqdm.write(f"Error during training: {type(e).__name__}: {e}")
         if use_wandb:
-            wandb.finish()
-        raise optuna.TrialPruned()
+            wandb.finish(exit_code=1)
+        raise
     finally:
-        # Call trial_finished only once after all seeds are done
-        if (
-            pruner is not None
-            and trial is not None
-            and hasattr(pruner, "complete_trial")
-        ):
-            pruner.complete_trial(trial.number)
+        # Notify the pruner once per trial. Only trials whose seeds all ran
+        # to the end feed the pruner's statistics; pruned/failed trials are
+        # discarded so their truncated loss curves don't skew the threshold.
+        if pruner is not None and trial is not None:
+            if trial_finished and hasattr(pruner, "complete_trial"):
+                pruner.complete_trial(trial.number)
+            elif not trial_finished and hasattr(pruner, "discard_trial"):
+                pruner.discard_trial(trial.number)
 
     complete_count = manifest.get_complete_count()
     return manifest.get_total_loss() / (complete_count if complete_count > 0 else 1)

@@ -158,6 +158,9 @@ def train(
                     trial, base_config, opt_config, dl_train, dl_val
                 ),
                 n_trials=opt_config.trials,
+                # Config-dependent runtime failures (OOM, shape errors) become FAIL
+                # trials; other exceptions (bugs) propagate and stop the study.
+                catch=(RuntimeError,),
             )
 
             console.print("\n[bold green]Best trial:[/bold green]")
