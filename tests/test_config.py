@@ -288,3 +288,20 @@ def test_resumed_study_does_not_replay_proposals(tmp_path, monkeypatch):
     assert set(first).isdisjoint(again)
     fresh = ask_n(cfg("b").create_study("p"), 3)   # new study, same seed
     assert fresh == first
+
+
+def test_parallel_workers_do_not_repeat_proposals(tmp_path, monkeypatch):
+    """Two workers started on the same study at the same time (both see an
+    empty storage) must not propose identical parameters."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    monkeypatch.chdir(tmp_path)
+    cfg = _opt_config(study_name="par", sampler={"name": "optuna.samplers.TPESampler"})
+    worker_a, worker_b = cfg.create_study("p"), cfg.create_study("p")
+    proposals = []
+    for _ in range(4):                       # interleaved, like two processes
+        for study in (worker_a, worker_b):
+            t = study.ask()
+            proposals.append(t.suggest_float("x", 0, 1))
+            study.tell(t, proposals[-1])
+    assert len(set(proposals)) == len(proposals)

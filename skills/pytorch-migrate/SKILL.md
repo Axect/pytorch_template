@@ -80,6 +80,7 @@ Run these checks **in order** — the first missing feature determines the start
 | `pruner.py` has `rank_reliability` | `def rank_reliability` exists | v14 (pre-evaluation-methodology) |
 | `metrics.py` has `greater_is_better` | `greater_is_better` literal | v15 (pre-metric-objectives) |
 | `util.py` has `aggregate_seeds` | `def aggregate_seeds` exists | v15 (pre-metric-objectives) |
+| `config.py` has `TrialSeededSampler` | `class TrialSeededSampler` exists | v15 (pre-per-trial sampler seeds) |
 | All checks pass | — | Current (up to date) |
 
 ```bash
@@ -114,6 +115,7 @@ grep -c "class BestWeightsCallback" callbacks.py 2>/dev/null || echo "0"
 grep -c "def rank_reliability" pruner.py 2>/dev/null || echo "0"
 grep -c "greater_is_better" metrics.py 2>/dev/null || echo "0"
 grep -c "def aggregate_seeds" util.py 2>/dev/null || echo "0"
+grep -c "class TrialSeededSampler" config.py 2>/dev/null || echo "0"
 ```
 
 ---

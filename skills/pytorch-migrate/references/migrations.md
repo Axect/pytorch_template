@@ -905,6 +905,7 @@ Copy `$TEMPLATE_DIR/tests/test_methodology.py`. Update the `load_data` unpacking
 - `grep -c "def aggregate_seeds" util.py`
 - `grep -c "def get_values" checkpoint.py`
 - `grep -c "cv_folds" util.py`
+- `grep -c "class TrialSeededSampler" config.py`
 
 Monitors, early stopping, `best.pt`, best-epoch weights, the HPO objective and the pruner can now use any configured validation metric (`val_<name>`) in its own direction. The trial value can penalize seed-fragile configurations, and `hpo-finalize` evaluates only the selected trial on test and can score candidates by K-fold cross-validation. The template optimizer does not change (SPlus + ExpHyperbolicLR); AdamW + cosine is documented as an alternative. With default settings (`monitor: val_loss`, `metric: val_loss`, `seed_aggregate: mean`) training and trial values are unchanged.
 
@@ -928,6 +929,7 @@ Copy from `$TEMPLATE_DIR/config.py`:
 - New property `RunConfig.monitor_mode`.
 - `OptimizeConfig`: new field `seed_aggregate: str = "mean"` and class attribute `SEED_AGGREGATES = ("mean", "mean_std", "worst")`; `__post_init__` accepts `metric` of the form `val_loss` / `val_<name>` (the run config check happens in `run()`), validates `seed_aggregate`, and no longer rejects `PFLPruner` with `direction: maximize`.
 - New method `OptimizeConfig.run_kwargs()` returning `{"objective", "metric", "direction", "seed_aggregate"}`.
+- New class `TrialSeededSampler(optuna.samplers.BaseSampler)` (copy from `$TEMPLATE_DIR/config.py`): delegates `before_trial`, `infer_relative_search_space`, `sample_relative`, `sample_independent`, `after_trial` to a per-trial copy of the configured sampler built with `seed = base_seed + trial.number`; `reseed_rng` is a no-op. `OptimizeConfig._create_sampler()` (no arguments) wraps every sampler that accepts `seed` in it (base seed: `sampler.kwargs.seed` if set, else the top-level `seed`). Remove `OptimizeConfig._existing_trial_count` and the `seed_offset` argument; `create_study` calls `self._create_sampler()`. Reason: the trial-count offset gave every worker started on the same study the same seed (two processes, 12 trials: 7 distinct proposals), while trial numbers are unique across workers.
 
 ### checkpoint.py
 

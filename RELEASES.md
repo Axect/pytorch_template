@@ -2,6 +2,7 @@
 
 Metric objectives, seed-robust selection, cross-validated finalization (migration M15).
 
+- Parallel HPO workers no longer repeat proposals: samplers that take a `seed` are wrapped in `config.TrialSeededSampler`, a fresh sampler copy per trial seeded with `seed + trial.number`. The former offset by the stored trial count gave workers started together the same seed (two processes, 12 trials: 7 distinct values; now 12). Reproducibility for a new study and no replay after a restart are kept. `OptimizeConfig._existing_trial_count` and the `seed_offset` argument are removed
 - Metric objectives: every `metrics.Metric` declares `greater_is_better` (`r2`, `accuracy`: `True`; `mse`, `mae`: `False`). `MetricRegistry.monitor_mode(monitor)` returns `"min"`/`"max"` for `val_loss` or `val_<name>` of a configured metric (otherwise `ValueError` listing the available monitors); `metrics.monitor_value(monitor, val_loss, metrics)` reads its value
 - `RunConfig.monitor` and `checkpoint_config.monitor` accept `val_<name>`; config loading checks that the monitor exists and that `early_stopping_config.mode` (when enabled) and `checkpoint_config.mode` match its direction. New `RunConfig.monitor_mode`. `SUPPORTED_MONITORS` is removed
 - `EarlyStoppingCallback(monitor=...)` tracks the run's monitor; `CheckpointCallback` passes the checkpoint monitor's value to `CheckpointManager.maybe_save(..., monitor_value=...)` for `best.pt`; `BestWeightsCallback(monitor, mode)` stores `{epoch, monitor, value, val_loss, model_state_dict}` and discards a file written for another monitor

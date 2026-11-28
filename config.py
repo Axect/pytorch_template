@@ -442,6 +442,55 @@ def default_run_config():
     )
 
 
+class TrialSeededSampler(optuna.samplers.BaseSampler):
+    """Runs a fresh copy of the configured sampler for every trial, seeded
+    with ``base_seed + trial.number``.
+
+    Optuna's TPE, random and grid samplers keep their history in the study
+    storage and only their random number generator in memory, so a
+    per-trial copy samples like a long-lived one except that its randomness
+    is tied to the trial number instead of to the process. Trial numbers are
+    assigned atomically by the storage, therefore:
+
+    * the same seed reproduces the same proposals for a new study;
+    * a restarted study continues with new seeds instead of replaying the
+      proposals of its first run;
+    * parallel workers sharing one storage never draw identical random
+      proposals (a single seeded sampler per worker would give every worker
+      started on the same study the same sequence).
+    """
+
+    def __init__(self, factory, base_seed: int):
+        self._factory = factory
+        self._base_seed = base_seed
+        self._samplers = {}  # trial number -> sampler for that trial
+
+    def _for(self, trial):
+        sampler = self._samplers.get(trial.number)
+        if sampler is None:
+            sampler = self._samplers[trial.number] = self._factory(self._base_seed + trial.number)
+        return sampler
+
+    def before_trial(self, study, trial):
+        self._for(trial).before_trial(study, trial)
+
+    def infer_relative_search_space(self, study, trial):
+        return self._for(trial).infer_relative_search_space(study, trial)
+
+    def sample_relative(self, study, trial, search_space):
+        return self._for(trial).sample_relative(study, trial, search_space)
+
+    def sample_independent(self, study, trial, param_name, param_distribution):
+        return self._for(trial).sample_independent(study, trial, param_name, param_distribution)
+
+    def after_trial(self, study, trial, state, values):
+        self._for(trial).after_trial(study, trial, state, values)
+        self._samplers.pop(trial.number, None)
+
+    def reseed_rng(self):
+        pass  # seeds are per trial; nothing process-wide to reseed
+
+
 @dataclass
 class OptimizeConfig:
     study_name: str
@@ -493,7 +542,7 @@ class OptimizeConfig:
         with open(path, "w") as file:
             yaml.dump(asdict(self), file, sort_keys=False)
 
-    def _create_sampler(self, seed_offset: int = 0):
+    def _create_sampler(self):
         module_name, class_name = self.sampler["name"].rsplit(".", 1)
         module = importlib.import_module(module_name)
         sampler_class = getattr(module, class_name)
@@ -501,21 +550,28 @@ class OptimizeConfig:
         sampler_kwargs = dict(self.sampler.get("kwargs") or {})
         if class_name == "GridSampler":
             sampler_kwargs["search_space"] = self.grid_search_space()
-        # Forward the top-level `seed` for reproducible HPO unless the
-        # sampler kwargs set one explicitly. `seed_offset` (= number of trials
-        # already in a resumed study) keeps a restarted study from replaying
-        # the exact same proposals while staying deterministic.
         try:
             accepts_seed = "seed" in inspect.signature(sampler_class).parameters
         except (TypeError, ValueError):
             accepts_seed = False
-        if accepts_seed:
-            sampler_kwargs.setdefault("seed", self.seed + seed_offset)
-        # TPE's multivariate / group / constant_liar are flagged experimental
-        # by Optuna but are the recommended settings; don't warn every run.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
-            return sampler_class(**sampler_kwargs)
+
+        def build(seed=None):
+            kwargs = dict(sampler_kwargs)
+            if seed is not None:
+                kwargs["seed"] = seed
+            # TPE's multivariate / group / constant_liar are flagged
+            # experimental by Optuna but are the recommended settings.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
+                return sampler_class(**kwargs)
+
+        if not accepts_seed:
+            return build()
+        # Seed = top-level `seed` (or sampler.kwargs.seed) + trial number:
+        # reproducible, a restarted study does not replay earlier proposals,
+        # and parallel workers sharing the storage (unique trial numbers)
+        # never draw the same random proposals.
+        return TrialSeededSampler(build, int(sampler_kwargs.pop("seed", self.seed)))
 
     def create_pruner(self):
         if not self.pruner:
@@ -526,19 +582,6 @@ class OptimizeConfig:
         pruner_kwargs = self.pruner.get("kwargs", {})
         return pruner_class(**pruner_kwargs)
 
-    def _existing_trial_count(self, storage: str) -> int:
-        """Number of trials already stored for this study (0 if new)."""
-        try:
-            summaries = optuna.get_all_study_summaries(
-                storage, include_best_trial=False
-            )
-        except Exception:
-            return 0
-        for summary in summaries:
-            if summary.study_name == self.study_name:
-                return summary.n_trials
-        return 0
-
     def create_study(self, project, pruner=None):
         """Create (or load) the study.
 
@@ -547,9 +590,7 @@ class OptimizeConfig:
         are driven by ``run()`` instead and are not passed to Optuna.
         """
         storage = f"sqlite:///{project}.db"
-        sampler = self._create_sampler(
-            seed_offset=self._existing_trial_count(storage)
-        )
+        sampler = self._create_sampler()
         study = {
             "study_name": self.study_name,
             "storage": storage,
