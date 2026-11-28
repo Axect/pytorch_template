@@ -88,7 +88,7 @@ Trainer.val_epoch()
 
 ### 3. `GradientMonitorCallback` — priority 12
 
-**What it does:** Tracks the total gradient L2 norm of every optimizer step. The `Trainer` records it on device (after AMP unscaling, before clipping) in `trainer.step_grad_norms`. At epoch end the callback syncs **once**, stores the epoch maximum in `trainer._max_grad_norm`, and warns if any step exceeded `warn_threshold` (default: `1e4`). Previously this took one host sync per parameter per step. Trainers without `step_grad_norms` fall back to computing the norm in `on_train_step_end`, still on device.
+**What it does:** Tracks the total gradient L2 norm of every optimizer step. The `Trainer` records it on device (after AMP unscaling, before clipping) in `trainer.step_grad_norms`. At epoch end the callback syncs **once**, stores the epoch maximum in `trainer._max_grad_norm`, and warns if any step exceeded `warn_threshold` (default: `1e4`). Previously this took one host sync per parameter per step. When the trainer recorded no norms (no `step_grad_norms` attribute, or a `Trainer` subclass whose own `train_epoch` does not call `_optimizer_step`), the callback computes the norm in `on_train_step_end` instead, still on device.
 
 **When it fires:** `on_train_epoch_begin` (reset state), `on_train_step_end` (fallback only), `on_epoch_end` (sync + store result)
 
@@ -215,7 +215,7 @@ Supports `state_dict()` / `load_state_dict()` for checkpoint-resume compatibilit
 
 **When it fires:** `on_epoch_end`
 
-**Why it matters:** Always active regardless of `checkpoint_config`. This is the resume entry point: `python -m cli train <config> --resume` reads `latest_model.pt` and continues each non-completed seed from `epoch + 1` with optimizer/scheduler/RNG bit-exactly restored. To consume it as plain weights, do `torch.load("latest_model.pt", weights_only=False)["model_state_dict"]`.
+**Why it matters:** Always active regardless of `checkpoint_config`. This is the resume entry point: `python -m cli train <config> --resume` reads `latest_model.pt` and continues each non-completed seed from `epoch + 1` with optimizer/scheduler/RNG bit-exactly restored. The checkpoint is written in `on_epoch_end`, before `Trainer.train` steps the scheduler for that epoch, so `run()` replays that one `scheduler.step()` after loading; the resumed LR schedule and loss curve then match an uninterrupted run. To consume it as plain weights, do `torch.load("latest_model.pt", weights_only=False)["model_state_dict"]`.
 
 ---
 

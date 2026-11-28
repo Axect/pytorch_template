@@ -219,9 +219,11 @@ class GradientMonitorCallback(TrainingCallback):
     """Monitors total gradient norms to detect exploding gradients.
 
     Uses the per-optimizer-step norms the ``Trainer`` keeps on device
-    (``trainer.step_grad_norms``) and syncs **once per epoch**. Trainers
-    without that attribute fall back to computing the norm here, still on
-    device (no per-parameter ``.item()``).
+    (``trainer.step_grad_norms``) and syncs **once per epoch**. When the
+    trainer recorded none (no such attribute, or a subclass whose own
+    ``train_epoch`` bypasses ``Trainer._optimizer_step``), the norm is computed
+    here after each step instead, still on device (no per-parameter
+    ``.item()``).
     """
     priority = 12  # After OptimizerModeCallback (10)
 
@@ -234,7 +236,7 @@ class GradientMonitorCallback(TrainingCallback):
         self._fallback_norms = []
 
     def on_train_step_end(self, trainer, batch_idx, loss, **kwargs):
-        if hasattr(trainer, "step_grad_norms"):
+        if getattr(trainer, "step_grad_norms", None):
             return  # Trainer already records the norm of every optimizer step
         import torch
         grads = [p.grad for p in trainer.model.parameters() if p.grad is not None]
@@ -243,9 +245,9 @@ class GradientMonitorCallback(TrainingCallback):
 
     def on_epoch_end(self, trainer, epoch, train_loss, val_loss, metrics, **kwargs):
         import torch
-        norms = getattr(trainer, "step_grad_norms", None)
-        if norms is None:
-            norms = self._fallback_norms
+        # Trainer norms win when present; fallback entries recorded before the
+        # trainer's first optimizer step (grad accumulation) are discarded.
+        norms = getattr(trainer, "step_grad_norms", None) or self._fallback_norms
         if norms:
             stacked = torch.stack([n.float() for n in norms])
             max_norm, n_over = torch.stack(

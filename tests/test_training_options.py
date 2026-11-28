@@ -134,6 +134,34 @@ def test_gradient_monitor_fallback_for_custom_trainer():
     assert trainer._max_grad_norm == pytest.approx(math.sqrt(n_elem), rel=1e-5)
 
 
+def test_gradient_monitor_fallback_for_trainer_subclass():
+    """A Trainer subclass with its own train_epoch (no _optimizer_step) must
+    get real norms, not a silent 0 from the empty step_grad_norms list."""
+    class OwnLoopTrainer(Trainer):
+        def train_epoch(self, dl_train, epoch=None, total_epochs=None):
+            self.model.train()
+            self.callbacks.fire("on_train_epoch_begin", trainer=self, epoch=epoch)
+            for i, (x, y) in enumerate(dl_train):
+                loss = self.criterion(self.model(x), y)
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+                self.callbacks.fire("on_train_step_end", trainer=self,
+                                    batch_idx=i, loss=loss.item())
+            return 0.0
+
+    train_ds, _ = _data()
+    dl = DataLoader(train_ds, batch_size=32, shuffle=False)
+    m = _model(); opt = _sgd(m)
+    mon = GradientMonitorCallback()
+    t = OwnLoopTrainer(m, opt, _const_sched(opt), torch.nn.MSELoss(),
+                       callbacks=CallbackRunner([mon]))
+    t.train_epoch(dl)
+    mon.on_epoch_end(t, 0, 0.0, 0.0, {})
+    assert len(mon._fallback_norms) == len(dl)
+    assert t._max_grad_norm > 0.0
+
+
 # ---------------------------------------------------------------------------
 # AMP
 # ---------------------------------------------------------------------------
@@ -184,6 +212,20 @@ def test_exclude_bias_norm_from_weight_decay():
     plain = default_run_config().with_overrides(
         optimizer_config={"lr": 1e-3, "weight_decay": 0.1})
     assert len(plain.create_optimizer(plain.create_model()).param_groups) == 1
+
+
+def test_exclude_bias_norm_with_optimizer_default_weight_decay():
+    """AdamW decays by default (1e-2): the flag must split groups even when
+    optimizer_config does not set weight_decay."""
+    cfg = default_run_config().with_overrides(
+        optimizer_config={"lr": 1e-3},
+        training_config={"exclude_bias_norm_from_weight_decay": True})
+    model = cfg.create_model()
+    opt = cfg.create_optimizer(model)
+    wd = {g["weight_decay"]: sum(p.numel() for p in g["params"]) for g in opt.param_groups}
+    n_bias = sum(p.numel() for p in model.parameters() if p.ndim < 2)
+    assert wd[0.0] == n_bias
+    assert wd[torch.optim.AdamW([torch.zeros(1)]).defaults["weight_decay"]] > 0
 
 
 def test_compile_flag_calls_module_compile(tmp_path, monkeypatch):

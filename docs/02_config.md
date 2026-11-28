@@ -83,7 +83,7 @@ All fields are required unless a default is shown.
 | `grad_clip_norm` | `null` | Clip the total gradient L2 norm before each optimizer step. The recorded/logged `max_grad_norm` is the norm *before* clipping |
 | `grad_accum_steps` | `1` | Accumulate gradients over k micro-batches per optimizer step. The loss is divided by the true group size, so an incomplete last group is weighted correctly. The scheduler still steps once per epoch |
 | `amp` | `none` | `bf16` or `fp16` autocast for forward + loss (train and val). `fp16` uses a `torch.amp.GradScaler`, whose state is saved in every checkpoint and restored on `--resume` |
-| `exclude_bias_norm_from_weight_decay` | `false` | Parameters with `ndim < 2` (biases, norm scales) get `weight_decay: 0` (only when `optimizer_config.weight_decay` is set) |
+| `exclude_bias_norm_from_weight_decay` | `false` | Parameters with `ndim < 2` (biases, norm scales) get `weight_decay: 0`; the rest keep the configured or optimizer-default `weight_decay` (e.g. AdamW's `1e-2`) |
 | `compile` | `false` | `model.compile()` (in place; `state_dict` keys unchanged) |
 | `num_workers` | `0` | DataLoader workers (seeded per worker from torch's RNG) |
 | `pin_memory` | `null` | `null` = pin when `device` is CUDA |
@@ -196,7 +196,7 @@ search_space:
 
 **Sampler:** Any `optuna.samplers.*` class. `TPESampler` (Tree-structured Parzen Estimator) is the default and appropriate for most use cases. `GridSampler` is also supported — when selected, `OptimizeConfig` automatically constructs the grid from `categorical` entries in the search space. The top-level `seed` is forwarded to the sampler (unless `sampler.kwargs.seed` is set), so a new study with the same seed reproduces the sampled sequence. When an existing study is resumed (`load_if_exists`), the seed is offset by the number of stored trials, so the restart does not re-propose the parameters it already tried. An explicit `sampler.kwargs.seed` is used as given. `metric` currently only supports `val_loss` and `direction` must be `minimize` or `maximize`; other values raise `ValueError`.
 
-**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish feed the pruner's top-k statistics (`complete_trial`); pruned or failed trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
+**Pruner:** Optional. If omitted, all trials run to completion. The built-in `PFLPruner` prunes underperforming trials based on projected final loss across multiple seeds. Only trials whose seeds all finish with a finite loss feed the pruner's top-k statistics (`complete_trial`); pruned, failed, or diverged (objective `inf`) trials are dropped via `discard_trial`. Training errors are re-raised as-is. In HPO mode `study.optimize(catch=(RuntimeError,))` records config-dependent failures such as CUDA OOM as `FAIL` trials and keeps going, while programming errors stop the study.
 
 ---
 

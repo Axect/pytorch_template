@@ -536,6 +536,7 @@ Copy from `$TEMPLATE_DIR/checkpoint.py`:
 - `save_checkpoint` now calls `atomic_torch_save` instead of `torch.save`.
 - `SeedManifest.save` now writes through `_atomic_write`.
 - `CheckpointManager._epoch_of(path)` staticmethod; `_cleanup_old_checkpoints` sorts with `key=self._epoch_of` (numeric) instead of a plain `sorted()`.
+- `restore_rng_states`: pass `rng["torch_cpu"].cpu()` to `torch.random.set_rng_state`, and restore CUDA states per index with `torch.cuda.set_rng_state(state.cpu(), idx)` for `idx < torch.cuda.device_count()`. `load_checkpoint` maps every tensor to the training device, so without `.cpu()` `--resume` on CUDA fails with `TypeError: RNG state must be a torch.ByteTensor`.
 
 ### callbacks.py
 
@@ -562,10 +563,11 @@ Copy from `$TEMPLATE_DIR/callbacks.py`:
 
 - `Trainer.train_epoch`: compute `loss_val = loss.item()` once; if `not math.isfinite(loss_val)`, log and `return loss_val` **before** `zero_grad/backward/step`. Pass `loss=loss_val` to `on_train_step_end`.
 - `run()`:
-  - add `trial_finished = False` before the `try:` and set it to `True` after the seed loop;
-  - in `finally:` call `pruner.complete_trial(...)` only when `trial_finished`, otherwise `pruner.discard_trial(...)` (each guarded by `hasattr`);
+  - add `trial_finished = False` and `trial_diverged = False` before the `try:`; set `trial_diverged = True` before the `break` on an `inf` seed loss, and `trial_finished = not trial_diverged` after the seed loop;
+  - in `finally:` call `pruner.complete_trial(...)` only when `trial_finished`, otherwise `pruner.discard_trial(...)` (each guarded by `hasattr`); a diverged trial is discarded because its curve only holds the finite epochs before divergence;
   - the generic `except Exception` branch now re-raises the original exception (after `wandb.finish(exit_code=1)`) instead of `raise optuna.TrialPruned()`;
   - pass `resume_from_epoch=start_epoch if resumed_ckpt is not None else None` to `CSVLoggingCallback`;
+  - right after `load_checkpoint(...)` on resume, call `scheduler.step()` once (inside `warnings.catch_warnings()` ignoring the "Detected call of `lr_scheduler.step()`" warning; add `import warnings`): checkpoints are saved before the epoch's scheduler step, so without it the resumed run is one LR step behind;
   - the `model.pt` save block: if `val_loss` is non-finite and `latest_model.pt` exists, load its `model_state_dict` first; save with `atomic_torch_save`;
   - add `atomic_torch_save` to the `from checkpoint import (...)` line.
 
@@ -696,7 +698,7 @@ All new options default to the previous behavior. With default settings, results
 Copy from `$TEMPLATE_DIR/config.py`:
 - New dataclass `TrainingConfig`. Fields: `grad_clip_norm`, `grad_accum_steps`, `amp`, `exclude_bias_norm_from_weight_decay`, `compile`, `num_workers`, `pin_memory`, `deterministic`, `fast_tensor_loader`; class attribute `HASH_EXEMPT`.
 - `RunConfig.training_config: TrainingConfig` field (dict → dataclass conversion in `__post_init__`, plus validation of clip/accum/amp/num_workers).
-- `RunConfig.create_optimizer`: optional no-decay param group for `ndim < 2` params.
+- `RunConfig.create_optimizer`: with `exclude_bias_norm_from_weight_decay`, always split into a decay group (optimizer's configured or default `weight_decay`) and a `weight_decay: 0.0` group for `ndim < 2` params; do not gate on `optimizer_config["weight_decay"]` (AdamW decays by default).
 - `RunConfig.gen_group_name`: appends `_gc_/_ga_/_amp_/_nwd_` suffixes only for non-default values.
 
 ### provenance.py
@@ -729,7 +731,7 @@ Copy from `$TEMPLATE_DIR/util.py`:
 
 **Action:** Modify existing file
 
-- Replace `GradientMonitorCallback` (it consumes `trainer.step_grad_norms` and syncs once per epoch; device-side fallback for trainers without that attribute).
+- Replace `GradientMonitorCallback` (it consumes `trainer.step_grad_norms` and syncs once per epoch; when that list is missing or empty, e.g. a subclass with its own `train_epoch`, it computes a device-side norm in `on_train_step_end`).
 - Add the `_trainer_scaler(trainer)` helper; `CheckpointCallback` and `LatestModelCallback` pass `scaler=_trainer_scaler(trainer)`.
 
 ### checkpoint.py

@@ -243,3 +243,57 @@ def test_save_checkpoint_is_atomic(tmp_path, monkeypatch):
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     assert ckpt["epoch"] == 0
     assert [p for p in os.listdir(tmp_path) if p.endswith(".tmp")] == []
+
+
+def test_resume_reproduces_uninterrupted_run(tmp_path, monkeypatch):
+    """Crash after epoch 3's checkpoint, then run(resume=True): the LR
+    schedule and val curve must match a run that never stopped. Checkpoints
+    are written before scheduler.step(), so resume has to replay that step."""
+    import csv
+    import callbacks
+    from util import build_dataloaders, load_data, run
+
+    class _Crash(BaseException):
+        pass
+
+    monkeypatch.chdir(tmp_path)
+    cfg = default_run_config().with_overrides(
+        wandb=False, epochs=8, seeds=[1], scheduler_config={"T_max": 8})
+    torch.manual_seed(0)
+    dl_train, dl_val = build_dataloaders(cfg, *load_data(n=200))
+
+    def history(group):
+        path = tmp_path / "runs" / cfg.project / group / "1" / "metrics.csv"
+        with open(path, newline="") as f:
+            return [(r["epoch"], r["lr"], r["val_loss"]) for r in csv.DictReader(f)]
+
+    run(cfg, dl_train, dl_val, group_name="straight")
+
+    real = callbacks.LatestModelCallback.on_epoch_end
+
+    def crash_after_epoch_3(self, trainer, epoch, *a, **kw):
+        real(self, trainer, epoch, *a, **kw)
+        if epoch == 3:
+            raise _Crash
+
+    monkeypatch.setattr(callbacks.LatestModelCallback, "on_epoch_end", crash_after_epoch_3)
+    with pytest.raises(_Crash):
+        run(cfg, dl_train, dl_val, group_name="resumed")
+    monkeypatch.setattr(callbacks.LatestModelCallback, "on_epoch_end", real)
+    run(cfg, dl_train, dl_val, group_name="resumed", resume=True)
+
+    assert history("resumed") == history("straight")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_load_checkpoint_to_cuda_restores_rng(tmp_path):
+    """map_location='cuda:0' moves the saved RNG tensors to the GPU; restoring
+    them must still work (set_rng_state needs CPU ByteTensors)."""
+    model, optimizer, scheduler = _make_model_optimizer_scheduler()
+    path = str(tmp_path / "latest_model.pt")
+    save_checkpoint(path, model, optimizer, scheduler, epoch=0, val_loss=0.5, metrics={})
+    expected_cpu = torch.rand(3)
+    expected_cuda = torch.rand(3, device="cuda")
+    load_checkpoint(path, model, optimizer, scheduler, device="cuda:0")
+    assert torch.equal(torch.rand(3), expected_cpu)
+    assert torch.equal(torch.rand(3, device="cuda"), expected_cuda)

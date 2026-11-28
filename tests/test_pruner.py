@@ -65,6 +65,31 @@ def test_run_discards_pruned_trial(sample_config, tiny_dataset, tmp_path,
     assert pruner.top_pairs == []
 
 
+def test_run_discards_diverged_trial(sample_config, tiny_dataset, tmp_path,
+                                     monkeypatch):
+    """A trial that diverges (objective = inf) must not feed the pruner, even
+    though its curve holds the finite val losses reported before divergence."""
+    import torch
+    from torch.utils.data import DataLoader, TensorDataset
+    monkeypatch.chdir(tmp_path)
+    ds_train, ds_val = tiny_dataset
+    xs = torch.stack([ds_train[i][0] for i in range(len(ds_train))])
+    ys = torch.stack([ds_train[i][1] for i in range(len(ds_train))])
+    ys[0] = float("nan")  # first batch -> non-finite training loss
+    dl_train = DataLoader(TensorDataset(xs, ys), batch_size=32)
+    dl_val = DataLoader(ds_val, batch_size=32)
+    config = sample_config.with_overrides(wandb=False, epochs=3, seeds=[1, 2])
+
+    pruner = PFLPruner(n_startup_trials=100)
+    study = optuna.create_study()
+    trial = study.ask()
+    loss = run(config, dl_train, dl_val, group_name="g", trial=trial, pruner=pruner)
+    assert math.isinf(loss)
+    assert pruner.completed_trials == 0
+    assert pruner.top_pairs == []
+    assert PFLPruner.STORAGE_ATTR not in trial.user_attrs
+
+
 # ---------------------------------------------------------------------------
 # B: persistence via study storage, Optuna reporting, target_epoch, objective
 # ---------------------------------------------------------------------------

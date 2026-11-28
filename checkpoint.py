@@ -24,11 +24,16 @@ def capture_rng_states() -> dict:
 
 
 def restore_rng_states(rng: dict) -> None:
+    # torch RNG states must be CPU ByteTensors, but load_checkpoint maps every
+    # tensor to the training device (map_location="cuda:0" moves them to GPU).
     random.setstate(rng["python"])
     np.random.set_state(rng["numpy"])
-    torch.random.set_rng_state(rng["torch_cpu"])
+    torch.random.set_rng_state(rng["torch_cpu"].cpu())
     if "torch_cuda" in rng and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(rng["torch_cuda"])
+        # Restore per device index; a checkpoint written with more visible
+        # GPUs than are visible now only restores the devices that exist.
+        for idx, state in enumerate(rng["torch_cuda"][: torch.cuda.device_count()]):
+            torch.cuda.set_rng_state(state.cpu(), idx)
 
 
 def _atomic_write(path: str, write_fn) -> None:

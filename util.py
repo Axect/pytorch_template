@@ -25,6 +25,7 @@ import os
 import math
 import time
 import contextlib
+import warnings
 from math import pi
 
 
@@ -529,6 +530,7 @@ def run(
     criterion = run_config.create_criterion()
     use_wandb = run_config.wandb
     trial_finished = False  # True only if every seed ran to completion
+    trial_diverged = False  # a seed ended with a non-finite loss
 
     try:
         for seed_idx, seed in enumerate(seeds):
@@ -565,6 +567,16 @@ def run(
                         device=device, config_hash=config_hash, scaler=scaler,
                     )
                     start_epoch = int(resumed_ckpt["epoch"]) + 1
+                    # Checkpoints are written in on_epoch_end, before
+                    # Trainer.train calls scheduler.step() for that epoch, so
+                    # the restored scheduler/optimizer LR is one step behind.
+                    # Replay that step; the "lr_scheduler.step() before
+                    # optimizer.step()" warning is about call order only.
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore", message=r"Detected call of `lr_scheduler\.step\(\)`",
+                        )
+                        scheduler.step()
                     tqdm.write(
                         f"Resuming seed {seed} from epoch {start_epoch} "
                         f"(checkpoint val_loss={resumed_ckpt.get('val_loss', 'n/a')})"
@@ -713,11 +725,14 @@ def run(
             if use_wandb:
                 wandb.finish()
 
-            # Early stopping if loss becomes inf
+            # A diverged seed ends the trial (objective = inf). Its curve was
+            # cut at the divergence and only holds the finite epochs before
+            # it, so the trial must not feed the pruner's top-k statistics.
             if math.isinf(val_loss):
+                trial_diverged = True
                 break
 
-        trial_finished = True
+        trial_finished = not trial_diverged
 
     except optuna.TrialPruned:
         if use_wandb:

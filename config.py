@@ -301,17 +301,18 @@ class RunConfig:
         module = importlib.import_module(module_name)
         optimizer_class = getattr(module, class_name)
         params = model.parameters()
-        if (self.training_config.exclude_bias_norm_from_weight_decay
-                and self.optimizer_config.get("weight_decay", 0)):
+        if self.training_config.exclude_bias_norm_from_weight_decay:
             # Biases and norm-layer scales (ndim < 2) get no weight decay.
+            # Split regardless of optimizer_config: optimizers such as AdamW
+            # apply a non-zero weight_decay by default. The decay group keeps
+            # the optimizer's own (configured or default) weight_decay.
             decay, no_decay = [], []
             for p in model.parameters():
                 if p.requires_grad:
                     (decay if p.ndim >= 2 else no_decay).append(p)
-            params = [
-                {"params": decay},
-                {"params": no_decay, "weight_decay": 0.0},
-            ]
+            params = [{"params": decay}] if decay else []
+            if no_decay:
+                params.append({"params": no_decay, "weight_decay": 0.0})
         return optimizer_class(params, **self.optimizer_config)
 
     def create_scheduler(self, optimizer):
